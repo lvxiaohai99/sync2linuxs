@@ -2,7 +2,7 @@
 
 ## 概述
 
-[.syncignore](.syncignore) 文件类似 `.gitignore`，用于指定哪些文件和目录不需要同步。
+项目根目录的 [.syncignore](../.syncignore) 类似 `.gitignore`，用于指定哪些文件和目录不需要同步。
 
 ## 规则语法
 
@@ -53,7 +53,7 @@ temp*.log           # 支持通配符
 ### 特定问题 / 巨型仓（务必排除，否则整体同步会扫几百万文件）
 - `jgzd_git/iot_vst/` - 板级 SDK（forrepo：buildroot/kernel/chromium/output…）
 - `jgzd_git/mt/_thirdparty_measure/` - 第三方 deb/解压包
-- `jgzd_git/utils/rk3576-cross-toolchain/` - 已知有符号链接循环的目录
+- `**/rk3576-cross-toolchain/` - 交叉工具链（根目录或 utils 下都有；约几十万文件）
 - `**/buildroot/`、`**/prebuilts/`、`**/output/` - SDK/构建输出通用名
 - `.cursor/`、`.qoder/` - 本机 AI 工作区状态
 

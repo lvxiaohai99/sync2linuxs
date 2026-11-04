@@ -1,0 +1,45 @@
+{
+  "conflict_mode": "b-wins",
+  "sync_dir": "sync",
+  "max_delete_pct": 25,
+  "connect_timeout_sec": 10,
+  "checkers": 4,
+  "transfers": 2,
+  "contimeout": "15s",
+  "timeout": "5m",
+  "retries": 2,
+  "low_level_retries": 3,
+  "schedule": {
+    "task_name": "RcloneBisync-ServerA-ServerB",
+    "times": ["09:20", "18:00"]
+  },
+  "servers": {
+    "A": {
+      "remote": "serverA",
+      "label": "A",
+      "hosts": ["100.109.141.36", "192.168.193.203"],
+      "user": "lht",
+      "port": 22,
+      "key_file": "~/.ssh/id_ed25519_nano",
+      "password": ""
+    },
+    "B": {
+      "remote": "serverB",
+      "label": "B",
+      "hosts": ["10.255.10.38"],
+      "user": "lvhaitao",
+      "port": 22,
+      "key_file": "",
+      "password": ""
+    }
+  },
+  "rclone": {
+    "bin": "",
+    "version": "v1.75.1",
+    "extra_args": []
+  },
+  "paths": {
+    "syncignore": ".syncignore",
+    "log_dir": "logs"
+  }
+}

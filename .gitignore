@@ -1,13 +1,23 @@
-# 运行日志与锁文件
+# 本机配置（含密钥/密码；从 config.example.json 复制）
+config.json
+
+# 运行日志与锁
 logs/*.log
 logs/*.lock
 !logs/.gitkeep
 
-# rclone 二进制（体积大，请按 bin/README.md 自行下载）
+# rclone 二进制（按 OS 自动下载，不进 Git）
 bin/rclone.exe
 bin/rclone
+bin/rclone.zip
 
-# Windows / 编辑器
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+
+# 系统 / 编辑器
 Thumbs.db
 Desktop.ini
 .DS_Store
@@ -17,7 +27,7 @@ Desktop.ini
 *.swo
 *~
 
-# 临时文件
+# 临时
 *.tmp
 *.temp
 *.bak

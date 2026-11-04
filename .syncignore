@@ -159,8 +159,10 @@ target/
 *.war
 
 # ============ 特定问题目录 ============
-# 已知有符号链接循环的工具链目录
+# 交叉工具链（文件极多，且易有符号链接循环；utils 下与 jgzd_git 根下都可能出现）
 jgzd_git/utils/rk3576-cross-toolchain/
+jgzd_git/rk3576-cross-toolchain/
+**/rk3576-cross-toolchain/
 
 # --- 原则：只同步「源码/文档/配置」；不扫 SDK整仓、编译输出、预编译工具链、第三方解压包 ---
 
@@ -196,6 +198,10 @@ jgzd_git/mt/_thirdparty_measure/
 # *.tar
 # *.tar.gz
 # *.rar
+
+# Boost.Asio 自带 HTML 参考文档（目录极深、文件极多；弱网扫目录易 SSH 断线）
+**/asio-*/doc/
+**/asio/**/reference/
 
 # ============ 自定义规则 ============
 # 若 obu/libafl 也不需要同步、且体积很大，取消下一行注释：

@@ -159,10 +159,14 @@ target/
 *.war
 
 # ============ 特定问题目录 ============
-# 交叉工具链（文件极多，且易有符号链接循环；utils 下与 jgzd_git 根下都可能出现）
+# 交叉工具链（文件极多，且易有符号链接循环；不要走日常 bisync）
 jgzd_git/utils/rk3576-cross-toolchain/
 jgzd_git/rk3576-cross-toolchain/
 **/rk3576-cross-toolchain/
+# utils/toolchains 下 j5/rk3576 等整棵工具链（单次同步可出现二十万+「新文件」）
+utils/toolchains/
+**/toolchains/
+**/sysroot-sdk/
 
 # --- 原则：只同步「源码/文档/配置」；不扫 SDK整仓、编译输出、预编译工具链、第三方解压包 ---
 
@@ -178,6 +182,51 @@ jgzd_git/iot_vst/
 # mt 第三方测量包（deb/解压产物，体积大且非源码）
 jgzd_git/mt/_thirdparty_measure/
 **/_thirdparty_measure/
+
+# BSP rootfs 需要同步「你改过的配置/脚本」；系统树坏链会拖死整次 bisync
+# 注意：悬空软链接在 rclone 里常被当成「文件」，只写 dir/ 可能漏排，所以文件/目录两种都写
+#
+# 整个 var（运行时；含 run/lock/log 等悬空链接）
+**/rootfs*/data/var/
+**/rootfs*/data/var/**
+**/rootfs*/data/var/run
+**/rootfs*/data/var/lock
+**/rootfs*/data/var/log
+**/rootfs*/data/var/tmp
+**/rootfs*/data/var/cache
+**/rootfs*/data/var/spool
+**/rootfs*/data/var/lib
+**/rootfs*/data/dev/
+**/rootfs*/data/dev
+#
+# 坏软链接重灾区
+**/common-licenses/
+**/terminfo/
+**/usr/share/terminfo/
+**/ssl-*/private
+**/ssl/private
+**/etc/systemd/system/syslog.service
+#
+# rootfs 系统二进制
+**/rootfs*/data/bin/
+**/rootfs*/data/sbin/
+**/rootfs*/data/usr/bin/
+**/rootfs*/data/usr/sbin/
+**/rootfs*/data/lib/cpp
+**/rootfs*/data/lib/cpp/
+#
+# systemd 启用链接
+**/*.wants/
+**/etc/systemd/system/*.wants/
+#
+# 动态/指向 proc 的配置
+**/rootfs*/data/etc/mtab
+**/rootfs*/data/etc/resolv.conf
+**/rootfs*/data/etc/resolv-conf.systemd
+#
+# 内核树坏链
+**/scripts/dtc/include-prefixes/
+**/tools/testing/selftests/
 
 # 本机 AI/编辑器工作区状态（各端各自生成）
 .cursor/

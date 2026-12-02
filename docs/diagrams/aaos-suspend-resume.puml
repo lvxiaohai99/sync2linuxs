@@ -1,0 +1,126 @@
+@startuml aaos-suspend-resume
+' 车机休眠 / 唤醒时序图（按原图结构还原）
+' 渲染：https://www.plantuml.com/plantuml  或  java -jar plantuml.jar aaos-suspend-resume.puml
+
+skinparam backgroundColor #FAFAFA
+skinparam sequenceMessageAlign left
+skinparam responseMessageBelowArrow true
+skinparam maxMessageSize 220
+skinparam noteFontSize 11
+
+<style>
+participant {
+  Padding 8
+  FontStyle bold
+  BackgroundColor #FFFFFF
+  BorderColor #333333
+}
+lifeline {
+  LineColor #666666
+}
+arrow {
+  LineColor #333333
+}
+</style>
+
+skinparam sequence {
+  ArrowColor #333333
+  LifeLineBorderColor #666666
+  LifeLineBackgroundColor #FFFFFF
+  ParticipantBorderColor #333333
+  ParticipantBackgroundColor #FFFFFF
+  ParticipantFontStyle bold
+  BoxBorderColor #888888
+  GroupBorderColor #555555
+  GroupBackgroundColor #F5F5F5
+}
+
+title 车机休眠请求 → 物理休眠(S2R) → 硬件唤醒恢复\n（Java 层与 Native 层并行处理）
+
+participant "MCU\n/ GPIO" as MCU
+participant "Kernel\n/ TF-A" as KER
+participant "VHAL" as VHAL
+participant "CPMS\n(电源核心)" as CPMS
+participant "CPPD\n(Native策略)" as CPPD
+participant "GarageMode" as GM
+participant "WiFi /\nBT / Loc" as WBL
+participant "Audio(Java)\n/ Audio HAL" as AUD
+participant "PMS\n(屏幕)" as PMS
+
+== 休眠请求与系统业务处理（Java 层与 Native 层并行） ==
+
+MCU -> VHAL : 1. 休眠请求\n(AP_POWER_STATE_REQ\nSHUTDOWN_PREPARE / CAN_SLEEP)
+activate VHAL
+VHAL -> CPMS : 2. onApPowerStateChange()\n进入 SHUTDOWN_PREPARE
+deactivate VHAL
+activate CPMS
+
+CPMS -> CPMS : 3. 通知监听者\nonStateChanged(SHUTDOWN_PREPARE)
+CPMS -> GM : 4. 进入 GarageMode\n(等待 Job / 延后关机)
+activate GM
+GM --> CPMS : GarageMode 完成 / 超时
+deactivate GM
+
+group Java 层策略分发与执行
+  CPMS -> WBL : 5a. setWifiEnabled(false)
+  CPMS -> WBL : 5b. BluetoothAdapter.disable()
+  CPMS -> WBL : 5c. 关闭 Location
+  CPMS -> AUD : 5d. 静音 / 释放音频焦点
+  CPMS -> PMS : 5e. goToSleep()\n关闭屏幕
+end
+
+group Native 层策略分发与执行
+  CPMS -> CPPD : 6. applyPowerPolicy()\n/ notifyPowerPolicyChange
+  activate CPPD
+  CPPD -> AUD : 7. Audio HAL 进低功耗策略
+  CPPD -> KER : 8. 通知内核准备挂起\n(freeze / suspend prepare)
+  CPPD --> CPMS : 策略应用完成
+  deactivate CPPD
+end
+
+CPMS -> VHAL : 9. AP_POWER_STATE_REPORT\n(DEEP_SLEEP_ENTRY / 就绪休眠)
+activate VHAL
+VHAL -> MCU : 10. 上报 AP 已可休眠
+deactivate VHAL
+CPMS -> KER : 11. systemSuspend()\n进入内核挂起路径
+deactivate CPMS
+activate KER
+
+== 物理休眠 ==
+
+KER -> KER : 12. Suspend-to-RAM (S2R)\nCPU / 外设掉电，内存保持
+note over MCU, PMS #FFCCCC
+  **物理休眠中**：仅 MCU / 唤醒源保持监听
+end note
+deactivate KER
+
+== 硬件唤醒与系统恢复 ==
+
+MCU -> KER : 13. 硬件唤醒\n(GPIO / 点火 / 按键等唤醒源)
+activate KER
+KER -> KER : 14. TF-A / Kernel resume\n恢复运行
+KER -> VHAL : 15. 内核恢复完成通知
+deactivate KER
+activate VHAL
+
+VHAL -> CPMS : 16. onApPowerStateChange()\nSUSPEND_EXIT / WAIT_FOR_VHAL → ON
+deactivate VHAL
+activate CPMS
+
+CPMS -> CPPD : 17. 恢复电源策略\nnotifyPowerPolicyChange(ON)
+activate CPPD
+CPPD -> AUD : 18. Audio HAL 恢复
+CPPD --> CPMS
+deactivate CPPD
+
+CPMS -> WBL : 19. 恢复 WiFi / BT / Location
+CPMS -> PMS : 20. wakeUp()\n点亮屏幕
+CPMS -> AUD : 21. 恢复 Audio(Java)
+CPMS -> VHAL : 22. AP_POWER_STATE_REPORT\n(ON)
+deactivate CPMS
+
+note over MCU, PMS #CCFFCC
+  **系统恢复完成**：业务回到正常工作状态
+end note
+
+@enduml

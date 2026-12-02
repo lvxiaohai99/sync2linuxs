@@ -54,10 +54,16 @@ temp*.log           # 支持通配符
 - `jgzd_git/iot_vst/` - 板级 SDK（forrepo：buildroot/kernel/chromium/output…）
 - `jgzd_git/mt/_thirdparty_measure/` - 第三方 deb/解压包
 - `**/rk3576-cross-toolchain/` - 交叉工具链（根目录或 utils 下都有；约几十万文件）
+- `utils/toolchains/`、`**/toolchains/`、`**/sysroot-sdk/` - 交叉工具链整树（含 j5/rk3576，文件可达数十万）
 - `**/buildroot/`、`**/prebuilts/`、`**/output/` - SDK/构建输出通用名
+- rootfs 仍同步，但跳过易致命失败的系统树：
+  - `**/rootfs*/data/var/**`、`data/dev`（运行时；含悬空软链接）
+  - `**/common-licenses/`、`**/terminfo/`、`**/*.wants/`、`syslog.service`
+  - `data/bin`、`sbin`、`usr/bin`、`usr/sbin`（系统二进制坏链）
+  - `etc/mtab`、`resolv.conf`、内核 `include-prefixes` / `selftests`
 - `.cursor/`、`.qoder/` - 本机 AI 工作区状态
 
-**原则：** 日常 bisync 只同步源码/文档/配置；完整 SDK、工具链、编译产物用 git 或单独拷贝。
+**原则：** 日常 bisync 同步源码/文档/配置；SDK、工具链、编译产物、rootfs 系统坏链区用排除或单独拷贝。
 
 ## 使用方法
 

@@ -1,5 +1,20 @@
 #!/usr/bin/env bash
 # macOS 日常同步入口 → scripts/sync.py
+#
+# 用法示例：
+#   ./scripts/macos/sync.sh
+#   ./scripts/macos/sync.sh --path utils --conflict a-wins
+#   ./scripts/macos/sync.sh --path utils --mirror a-to-b --force
+#   ./scripts/macos/sync.sh --path utils --mirror a-to-b --force --no-exclude
+#
+# 参数（与 Windows / Linux / sync.py 一致）：
+#   --path DIR          只同步 sync 下子目录
+#   --conflict MODE     双向冲突：keep-both|newer|a-wins|b-wins
+#   --mirror a-to-b|b-to-a  强制单向整目录覆盖
+#   --no-exclude        忽略 .syncignore（完整镜像）
+#   --force             允许大批量删除
+#   --resync            重建基准
+#   --dry-run           只打印命令
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"

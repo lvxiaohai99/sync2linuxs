@@ -92,12 +92,56 @@ python scripts/sync.py
 |------|------|
 | `hosts` | 多 IP，按顺序探测，谁通连谁 |
 | `sync_dir` | 远端目录名，默认 `sync` → `~/sync` |
-| `conflict_mode` | `keep-both` / `newer` / `a-wins` / `b-wins` |
+| `conflict_mode` | 默认冲突策略：`keep-both` / `newer` / `a-wins` / `b-wins` |
 | `key_file` | SSH 私钥；没有就 `""` |
 | `password` | 无密钥时的 SSH 密码 |
 | `schedule.times` | 定时同步时间（Windows 计划任务 / Mac·Linux cron） |
 
 完整示例见 [config.example.json](config.example.json)。
+
+### 手动指定目录 / 冲突谁赢 / 强制单向覆盖
+
+日常整仓仍是**双向**同步。需要时可以只同步某个子目录，或强制让一边完全覆盖另一边：
+
+三端参数一致（核心都是 `scripts/sync.py`）：
+
+```powershell
+# Windows
+.\scripts\windows\sync.ps1 -Path utils -Conflict a-wins
+.\scripts\windows\sync.ps1 -Path utils -Mirror a-to-b -ForceLargeDelete
+.\scripts\windows\sync.ps1 -Path utils -Mirror a-to-b -ForceLargeDelete -NoFilter
+```
+
+```bash
+# macOS
+./scripts/macos/sync.sh --path utils --conflict a-wins
+./scripts/macos/sync.sh --path utils --mirror a-to-b --force
+./scripts/macos/sync.sh --path utils --mirror a-to-b --force --no-exclude
+
+# Linux
+./scripts/linux/sync.sh --path utils --conflict a-wins
+./scripts/linux/sync.sh --path utils --mirror a-to-b --force
+./scripts/linux/sync.sh --path utils --mirror a-to-b --force --no-exclude
+
+# 或任意系统直接：
+python scripts/sync.py --path utils --mirror a-to-b --force --no-exclude
+```
+
+| 参数 | 含义 |
+|------|------|
+| `-Path` / `--path` | 只处理 `~/sync` 下这个子目录 |
+| `-Conflict` / `--conflict` | **双向**时：冲突文件谁赢（`a-wins` / `b-wins` / `newer` / `keep-both`） |
+| `-Mirror` / `--mirror` | **强制单向整目录覆盖**：`a-to-b`=A→B，`b-to-a`=B→A |
+| `-NoFilter` / `--no-exclude` | 忽略 `.syncignore`，本次不做排除（完整镜像） |
+| `-ForceLargeDelete` / `--force` | 允许大批量删除目标端多余文件 |
+
+区别（很重要）：
+
+- `-Conflict a-wins`：两边都改过的文件才听 A；不是整文件夹强推  
+- `-Mirror a-to-b`：指定范围内，**全部以 A 为准**，B 会变成和 A 一样（默认仍受 `.syncignore` 限制）  
+- `-Mirror` + `-NoFilter`：连过滤也不要，真正完整镜像  
+
+单向覆盖后，若还要继续日常双向同步，对该路径再跑一次带 `-Resync` 的同步以重建基准。
 
 ---
 
@@ -106,13 +150,18 @@ python scripts/sync.py
 | 目的 | Windows | macOS | Linux |
 |------|---------|-------|-------|
 | 同步 | `.\scripts\windows\sync.ps1` | `./scripts/macos/sync.sh` | `./scripts/linux/sync.sh` |
-| 强制删除同步 | `.\scripts\windows\sync-force.ps1` | `./scripts/macos/sync-force.sh` | `./scripts/linux/sync-force.sh` |
-| 重建基准 | `.\scripts\windows\test-resync.ps1` | `./scripts/macos/test-resync.sh` | `./scripts/linux/test-resync.sh` |
+| 指定目录（双向） | `.\scripts\windows\sync.ps1 -Path 子目录 -Conflict a-wins` | `./scripts/macos/sync.sh --path 子目录 --conflict a-wins` | `./scripts/linux/sync.sh --path 子目录 --conflict a-wins` |
+| 强制单向覆盖 | `.\scripts\windows\sync.ps1 -Path 子目录 -Mirror a-to-b` | `./scripts/macos/sync.sh --path 子目录 --mirror a-to-b` | `./scripts/linux/sync.sh --path 子目录 --mirror a-to-b` |
+| 完整镜像（无过滤） | `.\scripts\windows\sync.ps1 -Path 子目录 -Mirror a-to-b -ForceLargeDelete -NoFilter` | `./scripts/macos/sync.sh --path 子目录 --mirror a-to-b --force --no-exclude` | `./scripts/linux/sync.sh --path 子目录 --mirror a-to-b --force --no-exclude` |
+| 强制删除同步 | `.\scripts\windows\sync-force.ps1`（可再加 `-Path`/`-Mirror`） | `./scripts/macos/sync-force.sh --path ... --mirror ...` | `./scripts/linux/sync-force.sh --path ... --mirror ...` |
+| 重建基准 | `.\scripts\windows\test-resync.ps1`（可加 `-Path`） | `./scripts/macos/test-resync.sh --path ...` | `./scripts/linux/test-resync.sh --path ...` |
 | 部署 | `.\scripts\windows\deploy.ps1` | `./scripts/macos/deploy.sh` | `./scripts/linux/deploy.sh` |
 
 ```bash
 python scripts/sync.py --dry-run
 python scripts/sync.py --show-config
+python scripts/sync.py --path git_code --mirror a-to-b
+python scripts/sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
 ```
 
 ---
@@ -130,8 +179,16 @@ python scripts/sync.py --show-config
 - [docs/syncignore.md](docs/syncignore.md) — 排除规则说明  
 - [docs/testing.md](docs/testing.md) — 测试步骤  
 - [docs/design.md](docs/design.md) — 早期方案设计（参考）  
+- [docs/diagrams/](docs/diagrams/) — PlantUML 时序图（含车机休眠/唤醒示例）  
 
 ---
 
-**版本：** 2.3  
-**最后更新：** 2026-11-04
+**版本：** 2.7  
+**最后更新：** 2026-11-30
+
+### 近期说明
+
+- `.so` 等编译产物默认不同步（见 `.syncignore`）
+- `rootfs` **仍同步**；排除坏链接/运行时目录（见 `.syncignore`）
+- Windows / macOS / Linux **同一套参数**：`--path`、`--conflict`、`--mirror`、`--no-exclude`、`--force`、`--resync`
+- 改完 `.syncignore` 或上次失败后，对该范围重建：`./scripts/<系统>/... --path git_code --resync`

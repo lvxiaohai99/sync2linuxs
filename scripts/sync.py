@@ -4,10 +4,16 @@
 跨平台双向同步核心（Windows / macOS / Linux）。
 
 用法:
-  python sync.py              # 日常同步
+  python sync.py              # 日常双向同步
   python sync.py --force      # 允许大批量删除（绕过 max-delete）
   python sync.py --resync     # 强制 --resync
   python sync.py --dry-run    # 只探测连通性并打印将执行的命令
+  python sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
+                              # 只同步指定子目录；冲突时以 A 为准
+  python sync.py --path git_code --mirror a-to-b
+                              # 强制单向：整个目录以 A 为准覆盖到 B（B 多出来的会被删）
+  python sync.py --path git_code --mirror a-to-b --force --no-exclude
+                              # 同上，且忽略 .syncignore，完整镜像
 
 配置全部来自项目根目录 config.json（可参考 config.example.json）。
 """
@@ -353,26 +359,42 @@ def diagnose_failure(log_file: Path, code: int, max_delete: int, project_root: P
         err_lines = [ln for ln in lines[-120:] if " ERROR:" in ln or " NOTICE:" in ln]
     err_text = "\n".join(err_lines)
 
-    if "too many deletes" in err_text:
+    if "too many deletes" in err_text or "max-delete threshold reached" in err_text:
         os_name = detect_os()
-        if os_name == "windows":
-            force_cmd = (
-                f'powershell -ExecutionPolicy Bypass -File '
-                f'"{project_root / "scripts" / "windows" / "sync-force.ps1"}"'
+        if "max-delete threshold reached" in err_text:
+            # rclone sync：--max-delete 是文件个数
+            tip = (
+                f'./sync.ps1 -Path <目录> -Mirror a-to-b -ForceLargeDelete'
+                if os_name == "windows"
+                else './sync.sh --path <目录> --mirror a-to-b --force'
             )
-        elif os_name == "macos":
-            force_cmd = f'"{project_root / "scripts" / "macos" / "sync-force.sh"}"'
+            log("单向覆盖中止：删除个数达到上限（sync 的 --max-delete 是「个数」不是百分比）。", "WARN")
+            print("")
+            print("=" * 60)
+            print("  单向覆盖删除保护触发")
+            print("=" * 60)
+            print("请确认要用源端覆盖目标端后执行：")
+            print(f"  {tip}")
+            print("=" * 60)
         else:
-            force_cmd = f'"{project_root / "scripts" / "linux" / "sync-force.sh"}"'
-        log(f"同步已安全中止：触发 --max-delete {max_delete}% 删除保护。两端都未按这次计划改动。", "WARN")
-        print("")
-        print("=" * 60)
-        print("  删除保护已触发（too many deletes）")
-        print("=" * 60)
-        print("若确认就是要大删、另一端也要跟上，请手动执行：")
-        print(f"  {force_cmd}")
-        print("=" * 60)
-        log(f"手动强制同步命令: {force_cmd}", "WARN")
+            if os_name == "windows":
+                force_cmd = (
+                    f'powershell -ExecutionPolicy Bypass -File '
+                    f'"{project_root / "scripts" / "windows" / "sync-force.ps1"}"'
+                )
+            elif os_name == "macos":
+                force_cmd = f'"{project_root / "scripts" / "macos" / "sync-force.sh"}"'
+            else:
+                force_cmd = f'"{project_root / "scripts" / "linux" / "sync-force.sh"}"'
+            log(f"同步已安全中止：触发 --max-delete {max_delete}% 删除保护。两端都未按这次计划改动。", "WARN")
+            print("")
+            print("=" * 60)
+            print("  删除保护已触发（too many deletes）")
+            print("=" * 60)
+            print("若确认就是要大删、另一端也要跟上，请手动执行：")
+            print(f"  {force_cmd}")
+            print("=" * 60)
+            log(f"手动强制同步命令: {force_cmd}", "WARN")
     elif "prior lock file found" in err_text:
         log("同步失败：存在 bisync 锁文件。若无其他同步在跑，重新执行会尝试清除僵死锁。", "ERROR")
     elif "is a file not a directory" in err_text or "partial file rename" in err_text:
@@ -388,6 +410,26 @@ def diagnose_failure(log_file: Path, code: int, max_delete: int, project_root: P
 def build_remote_path(remote: str, host: str, sync_dir: str) -> str:
     # rclone 连接串：覆盖 conf 里的 host（认证信息写在 rclone.conf）
     return f"{remote},host={host}:{sync_dir}"
+
+
+def normalize_subpath(subpath: Optional[str]) -> str:
+    """把用户输入的子目录规范成相对路径（去掉首尾 /、反斜杠转正斜杠）。"""
+    if not subpath:
+        return ""
+    p = str(subpath).strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    p = p.strip("/")
+    if not p or p in (".", "..") or ".." in p.split("/"):
+        raise ValueError(f"非法 --path: {subpath!r}（请写 sync 下的相对目录，例如 git_code/bsp_repo）")
+    return p
+
+
+def join_sync_path(sync_dir: str, subpath: str = "") -> str:
+    """拼远端同步根：sync 或 sync/子目录。"""
+    base = (sync_dir or "sync").strip().strip("/")
+    sub = normalize_subpath(subpath)
+    return f"{base}/{sub}" if sub else base
 
 
 def rclone_config_path() -> Path:
@@ -489,7 +531,38 @@ def write_rclone_config(
     return conf_path
 
 
-def run_sync(force: bool = False, resync: bool = False, dry_run: bool = False) -> int:
+def normalize_mirror(mirror: Optional[str]) -> str:
+    """规范化单向覆盖方向：返回 a-to-b / b-to-a / 空字符串。"""
+    if not mirror:
+        return ""
+    raw = str(mirror).strip().lower().replace("_", "-").replace(" ", "")
+    raw = raw.replace("-->", "-to-").replace("->", "-to-").replace("=>", "-to-")
+    aliases = {
+        "a-to-b": "a-to-b",
+        "atob": "a-to-b",
+        "a2b": "a-to-b",
+        "ab": "a-to-b",
+        "a": "a-to-b",
+        "b-to-a": "b-to-a",
+        "btoa": "b-to-a",
+        "b2a": "b-to-a",
+        "ba": "b-to-a",
+        "b": "b-to-a",
+    }
+    if raw not in aliases:
+        raise ValueError(f"未知 --mirror: {mirror!r}（可选: a-to-b / b-to-a，表示强制单向覆盖）")
+    return aliases[raw]
+
+
+def run_sync(
+    force: bool = False,
+    resync: bool = False,
+    dry_run: bool = False,
+    path: Optional[str] = None,
+    conflict: Optional[str] = None,
+    mirror: Optional[str] = None,
+    no_exclude: bool = False,
+) -> int:
     cfg = load_config()
     os_name = detect_os()
     paths = cfg.get("paths") or {}
@@ -497,10 +570,25 @@ def run_sync(force: bool = False, resync: bool = False, dry_run: bool = False) -
     log_file = log_dir / f"bisync-{datetime.now():%Y%m%d}.log"
     log = make_logger(log_file)
 
-    conflict_mode = cfg.get("conflict_mode") or "newer"
+    try:
+        mirror_mode = normalize_mirror(mirror)
+    except ValueError as exc:
+        log(str(exc), "ERROR")
+        return 2
+
+    conflict_mode = (conflict or cfg.get("conflict_mode") or "newer").strip().lower()
     sync_dir = cfg.get("sync_dir") or "sync"
+    try:
+        subpath = normalize_subpath(path)
+        remote_root = join_sync_path(sync_dir, subpath)
+    except ValueError as exc:
+        log(str(exc), "ERROR")
+        return 2
     max_delete = int(cfg.get("max_delete_pct") or 25)
     connect_timeout = float(cfg.get("connect_timeout_sec") or 10)
+
+    if mirror_mode and conflict:
+        log("已指定 --mirror（强制单向覆盖），忽略 --conflict", "WARN")
 
     lock = FileLock(log_dir / "bisync.lock")
     if not lock.acquire():
@@ -508,7 +596,23 @@ def run_sync(force: bool = False, resync: bool = False, dry_run: bool = False) -
         return 0
 
     try:
-        log(f"========== 同步开始 (冲突策略: {conflict_mode}, OS: {os_name}) ==========")
+        scope = f"子目录 {subpath}" if subpath else "整仓"
+        if mirror_mode == "a-to-b":
+            mode_desc = "强制单向 A→B（目标 B 完全变成 A）"
+        elif mirror_mode == "b-to-a":
+            mode_desc = "强制单向 B→A（目标 A 完全变成 B）"
+        else:
+            mode_desc = f"双向 bisync，冲突策略 {conflict_mode}"
+        log(f"========== 同步开始 (范围: {scope}, 模式: {mode_desc}, OS: {os_name}) ==========")
+        if conflict and not mirror_mode:
+            log(f"本次冲突策略由命令行覆盖: {conflict_mode}（config.json 默认仍是 {cfg.get('conflict_mode') or 'newer'}）")
+        if mirror_mode:
+            log(
+                "警告：单向覆盖会让目标端多出来的文件被删除。"
+                "未加 --force 时有个数上限；要删干净请加 -ForceLargeDelete。"
+                "完成后若还要日常双向同步，建议对该路径再 --resync。",
+                "WARN",
+            )
 
         servers = cfg["servers"]
         server_a = servers["A"]
@@ -536,54 +640,30 @@ def run_sync(force: bool = False, resync: bool = False, dry_run: bool = False) -
             log(f"服务器B 所有地址都不可达 ({', '.join(server_b.get('hosts') or [])})，本次跳过", "WARN")
             return 0
 
-        path_a = build_remote_path(server_a["remote"], host_a, sync_dir)
-        path_b = build_remote_path(server_b["remote"], host_b, sync_dir)
+        path_a = build_remote_path(server_a["remote"], host_a, remote_root)
+        path_b = build_remote_path(server_b["remote"], host_b, remote_root)
 
         state_dir = bisync_state_dir()
         state_dir.mkdir(parents=True, exist_ok=True)
         clear_stale_rclone_locks(state_dir, log)
 
         syncignore = PROJECT_ROOT / (paths.get("syncignore") or ".syncignore")
-        exclude_args = load_excludes(syncignore, log)
-
-        c_args = conflict_args(conflict_mode)
-
-        has_ok = any(state_dir.glob("*.path1.lst"))
-        has_err = any(state_dir.glob("*.path1.lst-err"))
-        need_resync = resync or (not has_ok)
-        resync_args: List[str] = []
-        if need_resync:
-            if has_err and not resync:
-                log("上次同步致命失败（状态文件为 .lst-err），按 rclone 要求执行 --resync 恢复；这不是真正的首次运行", "WARN")
-            elif not has_ok:
-                log("未找到 bisync 成功状态（*.path1.lst），执行 --resync 建立基准", "WARN")
-            else:
-                log("按参数强制执行 --resync", "WARN")
-            resync_args = ["--resync"]
-
-        force_args: List[str] = []
-        if force:
-            force_args = ["--force"]
-            log(f"已启用 --force：允许超过 --max-delete {max_delete}% 的大批量删除", "WARN")
+        if no_exclude:
+            exclude_args: List[str] = []
+            log("已启用 --no-exclude：本次忽略 .syncignore，不做过滤（完整镜像）", "WARN")
+        else:
+            exclude_args = load_excludes(syncignore, log)
 
         rclone = find_rclone(cfg)
         # 每次同步前按配置写入认证（支持无 key、仅密码）
         write_rclone_config(cfg, host_a, host_b, rclone, log)
         extra = list((cfg.get("rclone") or {}).get("extra_args") or [])
 
-        cmd = [
-            str(rclone),
-            "bisync",
-            path_a,
-            path_b,
+        # 注意：bisync 的 --max-delete 是「百分比」；rclone sync 的 --max-delete 是「文件个数」
+        common_transfer = [
             "--verbose",
             "--log-file",
             str(log_file),
-            "--check-access",
-            "--resilient",
-            "--recover",
-            "--max-delete",
-            str(max_delete),
             "--create-empty-src-dirs",
             "--contimeout",
             str(cfg.get("contimeout") or "15s"),
@@ -599,7 +679,69 @@ def run_sync(force: bool = False, resync: bool = False, dry_run: bool = False) -
             str(int(cfg.get("transfers") or 2)),
             "--links",
         ]
-        cmd += force_args + exclude_args + c_args + resync_args + extra
+
+        force_args: List[str] = []
+        if mirror_mode:
+            if force:
+                # sync 默认不限制删除；强制单向时不要加 --max-delete
+                log("已启用 --force：单向覆盖不限制目标端删除数量（多余文件会删光）", "WARN")
+            else:
+                safety_n = max(int(max_delete), 25)
+                common_transfer += ["--max-delete", str(safety_n)]
+                log(
+                    f"单向覆盖未加 --force：最多删除 {safety_n} 个多余文件；"
+                    f"要删干净请加 -ForceLargeDelete",
+                    "WARN",
+                )
+        else:
+            common_transfer += ["--max-delete", str(max_delete)]
+            if force:
+                force_args = ["--force"]
+                log(f"已启用 --force：允许超过 --max-delete {max_delete}% 的大批量删除", "WARN")
+
+        if mirror_mode:
+            src, dst = (path_a, path_b) if mirror_mode == "a-to-b" else (path_b, path_a)
+            src_label, dst_label = ("A", "B") if mirror_mode == "a-to-b" else ("B", "A")
+            log(f"强制覆盖：源=服务器{src_label} ({src}) → 目标=服务器{dst_label} ({dst})")
+            cmd = [str(rclone), "sync", src, dst] + common_transfer + exclude_args + extra
+        else:
+            try:
+                c_args = conflict_args(conflict_mode)
+            except ValueError as exc:
+                log(str(exc), "ERROR")
+                return 2
+
+            has_ok = any(state_dir.glob("*.path1.lst"))
+            has_err = any(state_dir.glob("*.path1.lst-err"))
+            # 指定子目录时，整仓状态不能复用；首次对该路径同步强制 --resync
+            need_resync = resync or (not has_ok) or bool(subpath)
+            resync_args: List[str] = []
+            if need_resync:
+                if subpath and not resync:
+                    log(f"指定子目录同步：对该路径执行 --resync（只影响 {remote_root}）", "WARN")
+                elif has_err and not resync:
+                    log("上次同步致命失败（状态文件为 .lst-err），按 rclone 要求执行 --resync 恢复；这不是真正的首次运行", "WARN")
+                elif not has_ok:
+                    log("未找到 bisync 成功状态（*.path1.lst），执行 --resync 建立基准", "WARN")
+                else:
+                    log("按参数强制执行 --resync", "WARN")
+                resync_args = ["--resync"]
+
+            cmd = [
+                str(rclone),
+                "bisync",
+                path_a,
+                path_b,
+            ]
+            # 整仓保留 --check-access；子目录通常没有 RCLONE_TEST，跳过以免误失败
+            if subpath:
+                log("子目录同步：已跳过 --check-access（子路径通常无 RCLONE_TEST）")
+            else:
+                cmd.append("--check-access")
+            cmd += [
+                "--resilient",
+                "--recover",
+            ] + common_transfer + force_args + exclude_args + c_args + resync_args + extra
 
         log("执行: " + " ".join(cmd))
         if dry_run:
@@ -610,6 +752,8 @@ def run_sync(force: bool = False, resync: bool = False, dry_run: bool = False) -
         code = int(proc.returncode)
         if code == 0:
             log("同步完成 ✔")
+            if mirror_mode:
+                log("单向覆盖完成。若之后还要对该路径做日常双向同步，请加 --resync 重建基准。", "WARN")
         else:
             diagnose_failure(log_file, code, max_delete, PROJECT_ROOT, log)
         return code
@@ -809,6 +953,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--force", action="store_true", help="允许大批量删除（rclone --force）")
     parser.add_argument("--resync", action="store_true", help="强制 --resync")
     parser.add_argument("--dry-run", action="store_true", help="只探测并打印命令")
+    parser.add_argument(
+        "--path",
+        default="",
+        help="只同步 sync 下的子目录，例如 git_code/bsp_repo/rootfs-emmc",
+    )
+    parser.add_argument(
+        "--conflict",
+        choices=["keep-both", "newer", "a-wins", "b-wins"],
+        default=None,
+        help="双向同步时：冲突以谁为准（a-wins=A，b-wins=B）。若要整目录强制覆盖请用 --mirror",
+    )
+    parser.add_argument(
+        "--mirror",
+        default="",
+        help="强制单向覆盖整目录：a-to-b（A→B，B完全变成A）或 b-to-a（B→A）。可与 --path 联用",
+    )
+    parser.add_argument(
+        "--no-exclude",
+        action="store_true",
+        help="忽略 .syncignore，本次不做排除过滤（常与 --mirror 联用做完整镜像）",
+    )
     parser.add_argument("--show-config", action="store_true", help="打印解析后的配置并退出")
     parser.add_argument("--deploy", action="store_true", help="一键部署（检查/写配置/首次同步/装 cron）")
     parser.add_argument("--skip-cron", action="store_true", help="配合 --deploy：不写 crontab")
@@ -848,7 +1013,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         write_rclone_config(cfg, ha, hb, rclone, log)
         return 0
 
-    return run_sync(force=args.force, resync=args.resync, dry_run=args.dry_run)
+    return run_sync(
+        force=args.force,
+        resync=args.resync,
+        dry_run=args.dry_run,
+        path=args.path or None,
+        conflict=args.conflict,
+        mirror=args.mirror or None,
+        no_exclude=args.no_exclude,
+    )
 
 
 if __name__ == "__main__":

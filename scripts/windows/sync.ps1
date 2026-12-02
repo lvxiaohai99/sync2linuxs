@@ -2,11 +2,33 @@
 <#
 .SYNOPSIS
   Windows 日常同步入口 → 调用 scripts/sync.py
+
+.PARAMETER Path
+  只同步 sync 下的某个子目录，例如 git_code/bsp_repo/rootfs-emmc
+
+.PARAMETER Conflict
+  双向同步时，冲突以谁为准：keep-both / newer / a-wins / b-wins
+  （只影响「两边都改过」的文件，不是整目录强制覆盖）
+
+.PARAMETER Mirror
+  强制单向覆盖整目录：
+    a-to-b = A→B，目标 B 完全变成 A（B 多出来的会删）
+    b-to-a = B→A，目标 A 完全变成 B
+  可与 -Path 一起用：只强制覆盖该文件夹
+
+.PARAMETER NoFilter
+  忽略 .syncignore，本次不做排除过滤（完整镜像；常与 -Mirror 联用）
 #>
 param(
     [switch]$ForceLargeDelete,
     [switch]$Resync,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$NoFilter,
+    [string]$Path = "",
+    [ValidateSet("", "keep-both", "newer", "a-wins", "b-wins")]
+    [string]$Conflict = "",
+    [ValidateSet("", "a-to-b", "b-to-a", "a", "b", "A", "B")]
+    [string]$Mirror = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +57,10 @@ $argsList = @() + $py.Prefix + @($SyncPy)
 if ($ForceLargeDelete) { $argsList += '--force' }
 if ($Resync) { $argsList += '--resync' }
 if ($DryRun) { $argsList += '--dry-run' }
+if ($NoFilter) { $argsList += '--no-exclude' }
+if ($Path) { $argsList += @('--path', $Path) }
+if ($Conflict) { $argsList += @('--conflict', $Conflict) }
+if ($Mirror) { $argsList += @('--mirror', $Mirror.ToLower()) }
 
 & $py.Exe @argsList
 exit $LASTEXITCODE

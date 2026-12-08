@@ -1,0 +1,53 @@
+{
+  "hosts": {
+    "B": {
+      "role": "dev",
+      "description": "开发机",
+      "host": "10.255.10.38",
+      "user": "lvhaitao",
+      "identity": "~/.ssh/id_rsa_38",
+      "port": 22
+    },
+    "C208": {
+      "role": "test",
+      "description": "测试机 208",
+      "host": "10.254.208.3",
+      "user": "root",
+      "password": "改成真实密码",
+      "port": 22
+    },
+    "CVU6000": {
+      "role": "test",
+      "description": "测试机 vu6000",
+      "host": "192.168.3.1",
+      "user": "root",
+      "password": "rockchip",
+      "port": 22
+    }
+  },
+  "targets": {
+    "board208": {
+      "description": "可选快捷配方；也可不配，改由模型 + run_on_host/transfer 动态部署",
+      "host": "C208",
+      "build_host": "B",
+      "artifact": {
+        "from_B": "~/sync/out/app.bin",
+        "to_C": "/tmp/app.bin"
+      },
+      "deploy": [
+        "chmod +x /tmp/app.bin",
+        "echo DEPLOY_OK"
+      ],
+      "logs": [
+        { "name": "dmesg", "cmd": "dmesg | tail -n 100" }
+      ]
+    }
+  },
+  "defaults": {
+    "mode": "bridge",
+    "connect_timeout_sec": 12,
+    "command_timeout_sec": 120,
+    "log_max_chars": 40000,
+    "allow_arbitrary_run": true
+  }
+}

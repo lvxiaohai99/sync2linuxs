@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "dev-hub": {
+      "command": "python",
+      "args": ["${workspaceFolder}/dev_hub/run_mcp.py"],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

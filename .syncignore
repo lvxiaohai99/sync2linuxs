@@ -15,6 +15,7 @@
 
 # ============ 编译产物 ============
 # C/C++ 编译产物
+# 说明：日常默认排除 .a/.so；若某次要用 Mirror 带上 .so，请加 -NoFilter，不要改这里
 *.o
 *.obj
 *.a
@@ -43,6 +44,16 @@ cmake-build-*/
 # CMake 编译数据库（编译产物）
 compile_commands.json
 **/compile_commands.json
+
+# 点开头构建目录（如 .build-release/.build-debug；build-*/ 匹配不到点开头）
+# 参照 var 写法：目录本身 + 目录内容都排除，防悬空链接被当成文件漏排
+**/.build-*
+**/.build-*/
+**/.build-*/**
+
+# x509 构建输出（2026-12-07 日志确认此前未被排除，拖慢整仓 bisync）
+x509/out/
+x509/out/**
 
 # Make 中间文件
 *.d
@@ -106,11 +117,12 @@ cmake-build-*/
 .*.sw?
 
 # ============ 版本控制 ============
-# Git（嵌套仓库也要排除；只写 .git/ 时 rclone 可能漏掉子目录里的 .git）
-.git/
-.git/**
-**/.git/
-**/.git/**
+# 2026-12-07 起同步 .git（含提交历史）。注意：.git 是数据库不是普通文件，
+# 同一时间只在一端提交；两端同时 commit 会被 bisync 按 b-wins 合并 refs，可能损坏仓库。
+# 运行时锁文件/临时对象不同步（否则另一端 git 操作会卡死）：
+**/.git/*.lock
+**/.git/**/*.lock
+**/.git/objects/tmp_*
 *.orig
 
 # SVN
@@ -164,8 +176,13 @@ jgzd_git/utils/rk3576-cross-toolchain/
 jgzd_git/rk3576-cross-toolchain/
 **/rk3576-cross-toolchain/
 # utils/toolchains 下 j5/rk3576 等整棵工具链（单次同步可出现二十万+「新文件」）
+# 注意：rclone 的 **/toolchains/ 匹配「中间层」目录；用 -Path ops 时相对根就是 toolchains/，
+# 必须再写一条不带 ** 的 toolchains/，否则子目录同步仍会扫进去。
 utils/toolchains/
+toolchains/
+toolchains/**
 **/toolchains/
+**/toolchains/**
 **/sysroot-sdk/
 
 # --- 原则：只同步「源码/文档/配置」；不扫 SDK整仓、编译输出、预编译工具链、第三方解压包 ---
@@ -207,11 +224,15 @@ jgzd_git/mt/_thirdparty_measure/
 **/ssl/private
 **/etc/systemd/system/syslog.service
 #
-# rootfs 系统二进制
+# rootfs 系统二进制 / 插件（含悬空 .so 软链接，如 bfd-plugins/liblto_plugin.so）
 **/rootfs*/data/bin/
 **/rootfs*/data/sbin/
 **/rootfs*/data/usr/bin/
 **/rootfs*/data/usr/sbin/
+**/rootfs*/data/usr/lib/
+**/rootfs*/data/lib/
+**/bfd-plugins/
+**/liblto_plugin.so
 **/rootfs*/data/lib/cpp
 **/rootfs*/data/lib/cpp/
 #

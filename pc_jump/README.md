@@ -1,5 +1,7 @@
 # 通过 Tailscale 上的 Windows PC 跳转访问内网设备 (`pc_jump`)
 
+> **若本机 PC(A) 能 SSH 到开发机 B 与测试设备 C，但 B↔C 不通** —— 请用 **[`../dev_hub`](../dev_hub/)**（本机 MCP 部署/采日志）。详见 [38-devices.md](./38-devices.md)。
+
 本目录脚本让你在**无需 Tailscale 管理后台权限**的前提下，将 Windows 10/11 PC 作为 SSH 跳板机（`ProxyJump`），在这台 Linux 电脑上直接用原生 `ssh` / `scp` 访问 PC 能连上的所有内网设备（如 `10.255.10.38`、`192.168.3.1` 等）。
 
 ---

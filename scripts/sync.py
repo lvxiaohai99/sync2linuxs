@@ -227,6 +227,7 @@ def pick_reachable_host(
 
 
 def conflict_args(mode: str) -> List[str]:
+    """日常 bisync 冲突策略（--conflict-resolve）。"""
     mapping = {
         "keep-both": ["--conflict-resolve", "none", "--conflict-loser", "num", "--conflict-suffix", ".conflict"],
         "newer": ["--conflict-resolve", "newer"],
@@ -236,6 +237,20 @@ def conflict_args(mode: str) -> List[str]:
     if mode not in mapping:
         raise ValueError(f"未知 conflict_mode: {mode}（可选: {', '.join(mapping)}）")
     return mapping[mode]
+
+
+def resync_mode_args(mode: str) -> List[str]:
+    """--resync 时的偏好端。注意：rclone 的 --resync 默认等价于 --resync-mode path1（始终偏 A），
+    与 --conflict-resolve 无关；若不显式传入，配置成 b-wins 也会在 -Path/--resync 时被 A 覆盖。"""
+    mapping = {
+        "keep-both": "path1",
+        "newer": "newer",
+        "a-wins": "path1",
+        "b-wins": "path2",
+    }
+    if mode not in mapping:
+        raise ValueError(f"未知 conflict_mode: {mode}（可选: {', '.join(mapping)}）")
+    return ["--resync-mode", mapping[mode]]
 
 
 def load_excludes(syncignore: Path, log) -> List[str]:
@@ -725,7 +740,9 @@ def run_sync(
                     log("未找到 bisync 成功状态（*.path1.lst），执行 --resync 建立基准", "WARN")
                 else:
                     log("按参数强制执行 --resync", "WARN")
-                resync_args = ["--resync"]
+                # 必须同时带 --resync-mode：裸 --resync 固定偏 Path1(A)，会无视 b-wins
+                resync_args = ["--resync"] + resync_mode_args(conflict_mode)
+                log(f"resync 偏好与冲突策略一致: {conflict_mode} → {' '.join(resync_args)}")
 
             cmd = [
                 str(rclone),

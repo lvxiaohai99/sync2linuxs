@@ -54,7 +54,8 @@ temp*.log           # 支持通配符
 - `jgzd_git/iot_vst/` - 板级 SDK（forrepo：buildroot/kernel/chromium/output…）
 - `jgzd_git/mt/_thirdparty_measure/` - 第三方 deb/解压包
 - `**/rk3576-cross-toolchain/` - 交叉工具链（根目录或 utils 下都有；约几十万文件）
-- `utils/toolchains/`、`**/toolchains/`、`**/sysroot-sdk/` - 交叉工具链整树（含 j5/rk3576，文件可达数十万）
+- `toolchains/`、`toolchains/**`、`**/toolchains/`、`**/sysroot-sdk/` - 交叉工具链整树  
+  （重要：只用 `**/toolchains/` 时，整仓同步能排除 `ops/toolchains`；但 `-Path ops` 后相对路径变成顶层 `toolchains/`，`**/` 规则匹配不到，必须再有一条 `toolchains/`）
 - `**/buildroot/`、`**/prebuilts/`、`**/output/` - SDK/构建输出通用名
 - rootfs 仍同步，但跳过易致命失败的系统树：
   - `**/rootfs*/data/var/**`、`data/dev`（运行时；含悬空软链接）

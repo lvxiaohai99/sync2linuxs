@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dev-hub"
+version = "0.3.0"
+description = "PC(A) MCP hub: deploy from B to C and fetch logs when B/C cannot talk"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "mcp>=1.2",
+  "paramiko>=3.4",
+]
+
+[project.scripts]
+dev-hub-mcp = "hub.mcp_app:main"
+dev-hub = "hub.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

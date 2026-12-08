@@ -1,5 +1,11 @@
-# 本机配置（含密钥/密码；从 config.example.json 复制）
+# 本机配置（含密钥/密码；从 example 复制）
 config.json
+dev_hub/config.json
+dev_hub/config/local.json
+
+# dev_hub 采集落盘 / 桥进程状态
+logs/dev_hub/
+dev_hub/.run/
 
 # 运行日志与锁
 logs/*.log

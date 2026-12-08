@@ -15,6 +15,8 @@ sync2linuxs/
 ├── bin/                   # rclone（按系统自动下载）
 ├── docs/                  # 详细文档
 ├── logs/                  # 运行日志
+├── dev_hub/               # 本机 MCP：B 开发 → A 部署 C / 采日志（B↔C 不通时用）
+├── pc_jump/               # 旧：B 经 PC 跳 C（需 B 能连回 PC）
 └── scripts/
     ├── sync.py            # 跨平台核心（所有入口最终都调它）
     ├── windows/           # Windows 专用
@@ -92,7 +94,7 @@ python scripts/sync.py
 |------|------|
 | `hosts` | 多 IP，按顺序探测，谁通连谁 |
 | `sync_dir` | 远端目录名，默认 `sync` → `~/sync` |
-| `conflict_mode` | 默认冲突策略：`keep-both` / `newer` / `a-wins` / `b-wins` |
+| `conflict_mode` | 默认冲突策略：`keep-both` / `newer` / `a-wins` / `b-wins`（含 `--resync` 时的 `--resync-mode`，否则裸 resync 会固定偏 A） |
 | `key_file` | SSH 私钥；没有就 `""` |
 | `password` | 无密钥时的 SSH 密码 |
 | `schedule.times` | 定时同步时间（Windows 计划任务 / Mac·Linux cron） |
@@ -176,6 +178,10 @@ python scripts/sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
 
 ## 更多文档
 
+- [dev_hub/README.md](dev_hub/README.md) — **MCP 中枢**：开发机 B → 本机部署测试机 C / 采日志（B↔C 不通时）  
+- [dev_hub/docs/DESIGN.md](dev_hub/docs/DESIGN.md) — 实现方案（拓扑、工具面、为何在 A 跑）  
+- [dev_hub/docs/DEPLOY.md](dev_hub/docs/DEPLOY.md) — **MCP / Cursor 部署与配置**（相对路径、跨平台）  
+- [pc_jump/README.md](pc_jump/README.md) — 旧跳板方案（需 B 能连回 PC）  
 - [docs/syncignore.md](docs/syncignore.md) — 排除规则说明  
 - [docs/testing.md](docs/testing.md) — 测试步骤  
 - [docs/design.md](docs/design.md) — 早期方案设计（参考）  
@@ -183,8 +189,8 @@ python scripts/sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
 
 ---
 
-**版本：** 2.7  
-**最后更新：** 2026-11-30
+**版本：** 2.8  
+**最后更新：** 2026-12-08
 
 ### 近期说明
 

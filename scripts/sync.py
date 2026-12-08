@@ -10,6 +10,8 @@
   python sync.py --dry-run    # 只探测连通性并打印将执行的命令
   python sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
                               # 只同步指定子目录；冲突时以 A 为准
+  python sync.py --path ops --path x509 --conflict a-wins
+                              # 依次同步多个子目录（也可用 --path ops,x509）
   python sync.py --path git_code --mirror a-to-b
                               # 强制单向：整个目录以 A 为准覆盖到 B（B 多出来的会被删）
   python sync.py --path git_code --mirror a-to-b --force --no-exclude
@@ -438,6 +440,30 @@ def normalize_subpath(subpath: Optional[str]) -> str:
     if not p or p in (".", "..") or ".." in p.split("/"):
         raise ValueError(f"非法 --path: {subpath!r}（请写 sync 下的相对目录，例如 git_code/bsp_repo）")
     return p
+
+
+def parse_path_list(raw: Optional[List[str]]) -> List[Optional[str]]:
+    """展开 --path（可重复、可逗号/分号分隔）；未指定时返回 [None] 表示整仓一次。"""
+    if not raw:
+        return [None]
+    parts: List[str] = []
+    for item in raw:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        for piece in text.replace(";", ",").split(","):
+            p = piece.strip().replace("\\", "/").strip("/")
+            if p:
+                parts.append(p)
+    seen: set[str] = set()
+    out: List[Optional[str]] = []
+    for p in parts:
+        key = p.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out if out else [None]
 
 
 def join_sync_path(sync_dir: str, subpath: str = "") -> str:
@@ -972,8 +998,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="只探测并打印命令")
     parser.add_argument(
         "--path",
-        default="",
-        help="只同步 sync 下的子目录，例如 git_code/bsp_repo/rootfs-emmc",
+        action="append",
+        default=None,
+        help="只同步 sync 下的子目录；可重复或逗号分隔，例如 --path ops --path x509 或 --path ops,x509",
     )
     parser.add_argument(
         "--conflict",
@@ -1030,15 +1057,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         write_rclone_config(cfg, ha, hb, rclone, log)
         return 0
 
-    return run_sync(
-        force=args.force,
-        resync=args.resync,
-        dry_run=args.dry_run,
-        path=args.path or None,
-        conflict=args.conflict,
-        mirror=args.mirror or None,
-        no_exclude=args.no_exclude,
-    )
+    path_list = parse_path_list(args.path)
+    final_code = 0
+    for idx, one_path in enumerate(path_list):
+        if len(path_list) > 1 and one_path:
+            # 多目录时在各自 run_sync 日志里也会写范围；这里给终端一个总览提示
+            print(f"[INFO] ({idx + 1}/{len(path_list)}) 同步子目录: {one_path}")
+        code = run_sync(
+            force=args.force,
+            resync=args.resync,
+            dry_run=args.dry_run,
+            path=one_path,
+            conflict=args.conflict,
+            mirror=args.mirror or None,
+            no_exclude=args.no_exclude,
+        )
+        if code:
+            final_code = code
+    return final_code
 
 
 if __name__ == "__main__":

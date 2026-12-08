@@ -15,12 +15,10 @@
 
 # ============ 编译产物 ============
 # C/C++ 编译产物
-# 说明：日常默认排除 .a/.so；若某次要用 Mirror 带上 .so，请加 -NoFilter，不要改这里
+# 说明：.so / .so.* 已放开（业务库常要同步）；工具链仍由下方 toolchains 规则排除
 *.o
 *.obj
 *.a
-*.so
-*.so.*
 *.dylib
 *.dll
 *.exe
@@ -171,13 +169,17 @@ target/
 *.war
 
 # ============ 特定问题目录 ============
-# 交叉工具链（文件极多，且易有符号链接循环；不要走日常 bisync）
+# 交叉工具链（文件极多，含 .git 对象库；不要走日常 bisync）
+# 注意：rclone 的 **/dir/ 主要匹配「中间层」；用 -Path jgzd_git 时相对根就是
+# rk3576-cross-toolchain/，必须再写不带 ** 的顶层规则，否则会整棵（含 .git）漏同步。
 jgzd_git/utils/rk3576-cross-toolchain/
 jgzd_git/rk3576-cross-toolchain/
+rk3576-cross-toolchain/
+rk3576-cross-toolchain/**
 **/rk3576-cross-toolchain/
+**/rk3576-cross-toolchain/**
 # utils/toolchains 下 j5/rk3576 等整棵工具链（单次同步可出现二十万+「新文件」）
-# 注意：rclone 的 **/toolchains/ 匹配「中间层」目录；用 -Path ops 时相对根就是 toolchains/，
-# 必须再写一条不带 ** 的 toolchains/，否则子目录同步仍会扫进去。
+# 同上：-Path 后相对根是 toolchains/ 时，**/toolchains/ 匹配不到。
 utils/toolchains/
 toolchains/
 toolchains/**
@@ -187,10 +189,16 @@ toolchains/**
 
 # --- 原则：只同步「源码/文档/配置」；不扫 SDK整仓、编译输出、预编译工具链、第三方解压包 ---
 
-# iot_vst：目录里几乎只有 forrepo（完整板级 SDK）
-# forrepo 内含 buildroot/kernel/u-boot/chromium/output/prebuilts… 文件可达数百万
-# 这类仓应用 git clone / 单独拷贝，不要走日常 bisync
+# iot_vst：板级 SDK 仓（含数 GB 的 .git pack）；不要走日常 bisync
+# -Path jgzd_git 时相对根是 bsp/iot_vst/，仅写 jgzd_git/iot_vst/ 会漏排
 jgzd_git/iot_vst/
+jgzd_git/iot_vst/**
+bsp/iot_vst/
+bsp/iot_vst/**
+iot_vst/
+iot_vst/**
+**/iot_vst/
+**/iot_vst/**
 **/iot_vst/forrepo/
 **/buildroot/
 **/prebuilts/

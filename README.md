@@ -110,6 +110,7 @@ python scripts/sync.py
 ```powershell
 # Windows
 .\scripts\windows\sync.ps1 -Path utils -Conflict a-wins
+.\scripts\windows\sync.ps1 -Path ops,x509 -Conflict a-wins
 .\scripts\windows\sync.ps1 -Path utils -Mirror a-to-b -ForceLargeDelete
 .\scripts\windows\sync.ps1 -Path utils -Mirror a-to-b -ForceLargeDelete -NoFilter
 ```
@@ -117,21 +118,24 @@ python scripts/sync.py
 ```bash
 # macOS
 ./scripts/macos/sync.sh --path utils --conflict a-wins
+./scripts/macos/sync.sh --path ops,x509 --conflict a-wins
 ./scripts/macos/sync.sh --path utils --mirror a-to-b --force
 ./scripts/macos/sync.sh --path utils --mirror a-to-b --force --no-exclude
 
 # Linux
 ./scripts/linux/sync.sh --path utils --conflict a-wins
+./scripts/linux/sync.sh --path ops --path x509 --conflict a-wins
 ./scripts/linux/sync.sh --path utils --mirror a-to-b --force
 ./scripts/linux/sync.sh --path utils --mirror a-to-b --force --no-exclude
 
 # 或任意系统直接：
 python scripts/sync.py --path utils --mirror a-to-b --force --no-exclude
+python scripts/sync.py --path ops,x509 --conflict a-wins
 ```
 
 | 参数 | 含义 |
 |------|------|
-| `-Path` / `--path` | 只处理 `~/sync` 下这个子目录 |
+| `-Path` / `--path` | 只处理 `~/sync` 下这些子目录（可多个：`ops,x509` 或重复传参） |
 | `-Conflict` / `--conflict` | **双向**时：冲突文件谁赢（`a-wins` / `b-wins` / `newer` / `keep-both`） |
 | `-Mirror` / `--mirror` | **强制单向整目录覆盖**：`a-to-b`=A→B，`b-to-a`=B→A |
 | `-NoFilter` / `--no-exclude` | 忽略 `.syncignore`，本次不做排除（完整镜像） |
@@ -152,7 +156,7 @@ python scripts/sync.py --path utils --mirror a-to-b --force --no-exclude
 | 目的 | Windows | macOS | Linux |
 |------|---------|-------|-------|
 | 同步 | `.\scripts\windows\sync.ps1` | `./scripts/macos/sync.sh` | `./scripts/linux/sync.sh` |
-| 指定目录（双向） | `.\scripts\windows\sync.ps1 -Path 子目录 -Conflict a-wins` | `./scripts/macos/sync.sh --path 子目录 --conflict a-wins` | `./scripts/linux/sync.sh --path 子目录 --conflict a-wins` |
+| 指定目录（双向） | `.\scripts\windows\sync.ps1 -Path ops,x509 -Conflict a-wins` | `./scripts/macos/sync.sh --path ops,x509 --conflict a-wins` | `./scripts/linux/sync.sh --path ops,x509 --conflict a-wins` |
 | 强制单向覆盖 | `.\scripts\windows\sync.ps1 -Path 子目录 -Mirror a-to-b` | `./scripts/macos/sync.sh --path 子目录 --mirror a-to-b` | `./scripts/linux/sync.sh --path 子目录 --mirror a-to-b` |
 | 完整镜像（无过滤） | `.\scripts\windows\sync.ps1 -Path 子目录 -Mirror a-to-b -ForceLargeDelete -NoFilter` | `./scripts/macos/sync.sh --path 子目录 --mirror a-to-b --force --no-exclude` | `./scripts/linux/sync.sh --path 子目录 --mirror a-to-b --force --no-exclude` |
 | 强制删除同步 | `.\scripts\windows\sync-force.ps1`（可再加 `-Path`/`-Mirror`） | `./scripts/macos/sync-force.sh --path ... --mirror ...` | `./scripts/linux/sync-force.sh --path ... --mirror ...` |

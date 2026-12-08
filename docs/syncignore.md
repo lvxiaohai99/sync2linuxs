@@ -36,7 +36,7 @@ temp*.log           # 支持通配符
 
 ### 编译产物
 - `build/`, `install/` - 构建和安装目录
-- `*.o`, `*.so`, `*.dll`, `*.exe` - 二进制文件
+- `*.o`, `*.dll`, `*.exe` - 常见编译产物（**`.so` 已放开**，业务库可同步；工具链仍靠 `toolchains/` 排除）
 - `cmake-build-*/` - CMake 构建目录
 
 ### IDE 配置
@@ -51,9 +51,11 @@ temp*.log           # 支持通配符
 - `.git/`, `.svn/` - 版本控制目录
 
 ### 特定问题 / 巨型仓（务必排除，否则整体同步会扫几百万文件）
-- `jgzd_git/iot_vst/` - 板级 SDK（forrepo：buildroot/kernel/chromium/output…）
+- `jgzd_git/iot_vst/`、`bsp/iot_vst/`、`iot_vst/`、`**/iot_vst/` — 板级 SDK 整树（含数 GB 的 `.git` pack）  
+  （`-Path jgzd_git` 时路径是 `bsp/iot_vst/`，只写 `jgzd_git/iot_vst/` 会漏排）
 - `jgzd_git/mt/_thirdparty_measure/` - 第三方 deb/解压包
-- `**/rk3576-cross-toolchain/` - 交叉工具链（根目录或 utils 下都有；约几十万文件）
+- `rk3576-cross-toolchain/`、`rk3576-cross-toolchain/**`、`**/rk3576-cross-toolchain/` — 交叉工具链整树（含 `.git`，约几十万文件）  
+  （`-Path jgzd_git` 时相对根就是顶层 `rk3576-cross-toolchain/`，仅写 `**/…` 会漏排）
 - `toolchains/`、`toolchains/**`、`**/toolchains/`、`**/sysroot-sdk/` - 交叉工具链整树  
   （重要：只用 `**/toolchains/` 时，整仓同步能排除 `ops/toolchains`；但 `-Path ops` 后相对路径变成顶层 `toolchains/`，`**/` 规则匹配不到，必须再有一条 `toolchains/`）
 - `**/buildroot/`、`**/prebuilts/`、`**/output/` - SDK/构建输出通用名
@@ -144,7 +146,7 @@ my-project/*.o
 # C/C++ 项目
 *.o
 *.a
-*.so
+# 若也不想同步业务 .so，可自行加回：*.so / *.so.*
 build/
 install/
 CMakeCache.txt

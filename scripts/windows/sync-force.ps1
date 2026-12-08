@@ -7,7 +7,7 @@ param(
     [switch]$Resync,
     [switch]$DryRun,
     [switch]$NoFilter,
-    [string]$Path = "",
+    [string[]]$Path = @(),
     [ValidateSet("", "keep-both", "newer", "a-wins", "b-wins")]
     [string]$Conflict = "",
     [ValidateSet("", "a-to-b", "b-to-a", "a", "b", "A", "B")]

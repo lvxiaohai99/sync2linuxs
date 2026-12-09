@@ -71,6 +71,28 @@ function Test-PortListen([int]$p) {
     }
 }
 
+function Get-PortOwnerPid([int]$p) {
+    try {
+        $c = Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($null -eq $c) { return 0 }
+        return [int]$c.OwningProcess
+    } catch {
+        return 0
+    }
+}
+
+function Wait-PortListen([int]$p, [int]$TimeoutSec = 20) {
+    # Windows 上 python 启动器可能先退出再拉起子进程；以端口监听为准，不要死盯 Start-Process 的 PID
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $owner = Get-PortOwnerPid $p
+        if ($owner -gt 0) { return $owner }
+        Start-Sleep -Milliseconds 500
+    }
+    return 0
+}
+
 function Stop-Pid([int]$procId, [string]$name) {
     if (-not (Test-PidAlive $procId)) {
         Write-Warn "$name pid=$procId 已不在"
@@ -129,6 +151,14 @@ function Invoke-BridgeStart {
 
     $httpOut = Join-Path $RunDir "http-mcp.out.log"
     $httpErr = Join-Path $RunDir "http-mcp.err.log"
+    # 先清掉可能占用端口的孤儿进程（上次误判失败时可能已起来）
+    $orphan = Get-PortOwnerPid $Port
+    if ($orphan -gt 0) {
+        Write-Warn "端口 $Port 已被占用 (pid=$orphan)，先结束后再启动"
+        Stop-Pid $orphan "http-mcp(orphan)"
+        Start-Sleep -Milliseconds 800
+    }
+
     $http = Start-Process -FilePath $Python `
         -ArgumentList @($HttpEntry, "--port", "$Port") `
         -WorkingDirectory $Root `
@@ -136,13 +166,15 @@ function Invoke-BridgeStart {
         -RedirectStandardOutput $httpOut `
         -RedirectStandardError $httpErr
 
-    Start-Sleep -Seconds 2
-    if (-not (Test-PidAlive $http.Id) -or -not (Test-PortListen $Port)) {
-        Write-Err "HTTP MCP 启动失败。查看: $httpErr"
-        if (Test-Path $httpErr) { Get-Content $httpErr -Tail 30 }
+    Write-Info "等待 HTTP MCP 监听 127.0.0.1:$Port ..."
+    $httpPid = Wait-PortListen $Port 25
+    if ($httpPid -le 0) {
+        Write-Err "HTTP MCP 启动失败（端口未监听）。查看: $httpErr"
+        if (Test-Path $httpErr) { Get-Content $httpErr -Tail 40 }
+        if (Test-PidAlive $http.Id) { Stop-Pid $http.Id "http-mcp" }
         exit 1
     }
-    Write-Ok "HTTP MCP pid=$($http.Id) port=$Port"
+    Write-Ok "HTTP MCP pid=$httpPid port=$Port"
 
     Write-Info "start reverse tunnel -> $Remote ..."
     $sshOut = Join-Path $RunDir "ssh-tunnel.out.log"
@@ -166,7 +198,7 @@ function Invoke-BridgeStart {
     if (-not (Test-PidAlive $ssh.Id)) {
         Write-Err "SSH 隧道启动失败。查看: $sshErr"
         if (Test-Path $sshErr) { Get-Content $sshErr -Tail 30 }
-        Stop-Pid $http.Id "http-mcp"
+        Stop-Pid $httpPid "http-mcp"
         exit 1
     }
     Write-Ok "SSH tunnel pid=$($ssh.Id)  ($Remote 上 127.0.0.1:$Port -> 本机 MCP)"
@@ -174,7 +206,7 @@ function Invoke-BridgeStart {
     $state = [ordered]@{
         port      = $Port
         remote    = $Remote
-        http_pid  = $http.Id
+        http_pid  = $httpPid
         ssh_pid   = $ssh.Id
         started_at = (Get-Date).ToString("s")
         http_out  = $httpOut
@@ -184,7 +216,7 @@ function Invoke-BridgeStart {
         mcp_log_dir = $McpLogDir
     }
     Write-State $state
-    Add-Content -Path $BridgeLog -Value "$(Get-Date -Format o) START http=$($http.Id) ssh=$($ssh.Id) port=$Port remote=$Remote" -Encoding UTF8
+    Add-Content -Path $BridgeLog -Value "$(Get-Date -Format o) START http=$httpPid ssh=$($ssh.Id) port=$Port remote=$Remote" -Encoding UTF8
 
     Write-Ok "桥接已在后台运行。可用: bridge.ps1 status / stop / logs"
     Write-Host ""

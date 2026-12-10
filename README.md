@@ -96,8 +96,9 @@ python scripts/sync.py
 | `hosts` | 多 IP，按顺序探测，谁通连谁 |
 | `sync_dir` | 远端目录名，默认 `sync` → `~/sync` |
 | `conflict_mode` | 默认冲突策略：`keep-both` / `newer` / `a-wins` / `b-wins`（含 `--resync` 时的 `--resync-mode`，否则裸 resync 会固定偏 A） |
+| `preserve_exec` | 默认可不写（当作 `true`）：同步成功后对齐脚本可执行权限（`+x`）。rclone SFTP 本身不保权限，关了会丢 |
 | `key_file` | SSH 私钥；没有就 `""` |
-| `password` | 无密钥时的 SSH 密码 |
+| `password` | 无密钥时的 SSH 密码（若用密码且要对齐 `+x`，需本机 `pip install paramiko`） |
 | `schedule.times` | 定时同步时间（Windows 计划任务 / Mac·Linux cron） |
 
 完整示例见 [config.example.json](config.example.json)。
@@ -195,8 +196,8 @@ python scripts/sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
 
 ---
 
-**版本：** 2.8  
-**最后更新：** 2026-12-08
+**版本：** 2.9  
+**最后更新：** 2026-12-10
 
 ### 近期说明
 
@@ -204,3 +205,5 @@ python scripts/sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
 - `rootfs` **仍同步**；排除坏链接/运行时目录（见 `.syncignore`）
 - Windows / macOS / Linux **同一套参数**：`--path`、`--conflict`、`--mirror`、`--no-exclude`、`--force`、`--resync`
 - 改完 `.syncignore` 或上次失败后，对该范围重建：`./scripts/<系统>/... --path git_code --resync`
+- **可执行权限**：同步成功后会自动对齐 `+x`（一边有则两边都有；并对 `*.sh` 等脚本兜底）。不需要可设 `"preserve_exec": false`
+- 权限对齐经 SSH stdin 传路径（避免 Windows 命令行过长），输出按 UTF-8 解码（避免 GBK 报错）

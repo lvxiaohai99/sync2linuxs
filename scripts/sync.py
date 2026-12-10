@@ -25,13 +25,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 
 # 脚本在 scripts/，项目根目录上一级
@@ -572,6 +573,229 @@ def write_rclone_config(
     return conf_path
 
 
+def _find_ssh_exe() -> Optional[str]:
+    """本机 OpenSSH 客户端路径（Windows 通常自带）。"""
+    from shutil import which
+
+    return which("ssh")
+
+
+def ssh_exec(
+    server: Dict[str, Any],
+    host: str,
+    remote_cmd: str,
+    connect_timeout: float,
+    log,
+    stdin_data: Optional[str] = None,
+) -> Tuple[int, str, str]:
+    """
+    在远端执行一条命令。优先密钥 + 系统 ssh；密码登录则尝试 paramiko。
+    stdin_data 非空时写入远端标准输入（大批量路径请走 stdin，避免 Windows 命令行过长）。
+    返回 (exit_code, stdout, stderr)。
+    """
+    user = (server.get("user") or "").strip()
+    port = int(server.get("port") or 22)
+    key = (server.get("key_file") or "").strip()
+    password = (server.get("password") or "").strip()
+    label = server.get("label") or server.get("remote") or "?"
+    key_path = expand_path(key) if key else None
+    # Windows 默认 GBK 读管道会炸；统一按 UTF-8，坏字节替换掉
+    run_kw = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "check": False,
+    }
+
+    # 1) 有可用私钥 → OpenSSH（跨平台、无额外依赖）
+    if key_path and key_path.exists():
+        ssh_bin = _find_ssh_exe()
+        if not ssh_bin:
+            raise RuntimeError("未找到 ssh 客户端，无法同步可执行权限")
+        cmd = [
+            ssh_bin,
+            "-i",
+            str(key_path),
+            "-p",
+            str(port),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            f"ConnectTimeout={max(1, int(connect_timeout))}",
+            f"{user}@{host}",
+            remote_cmd,
+        ]
+        proc = subprocess.run(
+            cmd,
+            input=stdin_data if stdin_data is not None else None,
+            **run_kw,
+        )
+        return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+
+    # 2) 密码 → paramiko（与 dev_hub 同思路；未安装则明确提示）
+    if password:
+        try:
+            import paramiko  # type: ignore
+        except ImportError as exc:
+            raise RuntimeError(
+                f"服务器{label} 使用密码登录，同步可执行权限需要 paramiko。"
+                f"请执行: pip install paramiko"
+            ) from exc
+
+        client = paramiko.SSHClient()
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        try:
+            client.connect(
+                hostname=host,
+                port=port,
+                username=user,
+                password=password,
+                timeout=connect_timeout,
+                allow_agent=False,
+                look_for_keys=False,
+            )
+            stdin, stdout, stderr = client.exec_command(remote_cmd, timeout=600)
+            if stdin_data is not None:
+                stdin.write(stdin_data)
+                stdin.channel.shutdown_write()
+            out = stdout.read().decode("utf-8", errors="replace")
+            err = stderr.read().decode("utf-8", errors="replace")
+            code = int(stdout.channel.recv_exit_status())
+            return code, out, err
+        finally:
+            client.close()
+
+    raise RuntimeError(
+        f"服务器{label} 无法 SSH（需要有效 key_file，或 password + paramiko）"
+    )
+
+
+def _remote_bash(script: str) -> str:
+    """包成 bash -lc，避免远端默认 shell 差异。命令须保持较短。"""
+    return f"bash -lc {shlex.quote(script)}"
+
+
+def list_remote_executables(
+    server: Dict[str, Any],
+    host: str,
+    remote_root: str,
+    connect_timeout: float,
+    log,
+) -> Set[str]:
+    """列出远端 remote_root 下「用户可执行」的相对路径（不含 .git/objects）。"""
+    root = remote_root.strip("/")
+    # 命令很短；大量路径走 stdout，不再塞进 argv
+    script = (
+        f'cd "$HOME/{root}" 2>/dev/null || exit 0; '
+        f"find . -type f -perm -u=x ! -path '*/.git/objects/*' -print 2>/dev/null "
+        f"| sed 's|^\\./||' | sed '/^$/d'"
+    )
+    code, out, err = ssh_exec(
+        server, host, _remote_bash(script), connect_timeout, log
+    )
+    if code != 0:
+        raise RuntimeError(f"列出可执行文件失败 (exit {code}): {err.strip() or out.strip()}")
+    return {line.strip().replace("\\", "/") for line in out.splitlines() if line.strip()}
+
+
+def apply_remote_executables(
+    server: Dict[str, Any],
+    host: str,
+    remote_root: str,
+    rel_paths: Set[str],
+    connect_timeout: float,
+    log,
+) -> int:
+    """
+    在远端对给定相对路径 chmod u+x，并再给常见脚本后缀补一次可执行位。
+    路径列表经 SSH stdin 传入，避免 Windows「文件名或扩展名太长」(WinError 206)。
+    """
+    root = remote_root.strip("/")
+    payload = "\n".join(sorted(p for p in rel_paths if p and "\n" not in p and "\x00" not in p))
+    # 远端：先读 stdin 路径列表，再对 *.sh 等兜底。命令行本身很短。
+    # 注意：路径列表走 stdin；这里命令行保持短。find 用进程替换，避免管道子 shell 弄丢计数。
+    remote_cmd = _remote_bash(
+        f"""
+set +e
+cd "$HOME/{root}" || exit 1
+n=0
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  [ -f "$f" ] || continue
+  chmod u+x -- "$f" 2>/dev/null && n=$((n+1))
+done
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  chmod u+x -- "$f" 2>/dev/null && n=$((n+1))
+done < <(find . -type f \\( -name '*.sh' -o -name '*.bash' -o -name '*.zsh' -o -name '*.ksh' -o -name '*.command' \\) ! -path '*/.git/objects/*' ! -perm -u=x -print 2>/dev/null | sed 's|^\\./||')
+echo "$n"
+""".strip()
+    )
+    code, out, err = ssh_exec(
+        server,
+        host,
+        remote_cmd,
+        connect_timeout,
+        log,
+        stdin_data=payload + ("\n" if payload else ""),
+    )
+    if code != 0:
+        raise RuntimeError(f"chmod 失败 (exit {code}): {err.strip() or out.strip()}")
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    try:
+        return int(lines[-1]) if lines else 0
+    except ValueError:
+        return 0
+
+
+def reconcile_executable_bits(
+    cfg: Dict[str, Any],
+    host_a: str,
+    host_b: str,
+    remote_root: str,
+    connect_timeout: float,
+    log,
+) -> None:
+    """
+    rclone SFTP 不会保留 Unix 可执行位。同步成功后：
+    1) 收集 A/B 上已有 +x 的文件，取并集，两边都 chmod u+x（谁有就传给谁）
+    2) 再对 *.sh 等脚本后缀做兜底 +x
+    """
+    servers = cfg["servers"]
+    server_a = servers["A"]
+    server_b = servers["B"]
+    log(f"对齐可执行权限（范围: {remote_root}）…")
+
+    try:
+        exec_a = list_remote_executables(server_a, host_a, remote_root, connect_timeout, log)
+        exec_b = list_remote_executables(server_b, host_b, remote_root, connect_timeout, log)
+    except Exception as exc:
+        log(f"读取可执行位失败，已跳过权限对齐: {exc}", "WARN")
+        return
+
+    union = exec_a | exec_b
+    only_a = exec_a - exec_b
+    only_b = exec_b - exec_a
+    log(
+        f"可执行文件：A={len(exec_a)} B={len(exec_b)} 并集={len(union)}"
+        f"（仅 A 有 {len(only_a)}，仅 B 有 {len(only_b)}；另会对 *.sh 等做兜底）"
+    )
+
+    try:
+        n_a = apply_remote_executables(
+            server_a, host_a, remote_root, union, connect_timeout, log
+        )
+        n_b = apply_remote_executables(
+            server_b, host_b, remote_root, union, connect_timeout, log
+        )
+        log(f"可执行权限已对齐 ✔（A 处理约 {n_a} 次，B 处理约 {n_b} 次）")
+    except Exception as exc:
+        log(f"写入可执行位失败（文件内容已同步，仅权限可能仍缺 +x）: {exc}", "WARN")
+
+
 def normalize_mirror(mirror: Optional[str]) -> str:
     """规范化单向覆盖方向：返回 a-to-b / b-to-a / 空字符串。"""
     if not mirror:
@@ -797,6 +1021,19 @@ def run_sync(
             log("同步完成 ✔")
             if mirror_mode:
                 log("单向覆盖完成。若之后还要对该路径做日常双向同步，请加 --resync 重建基准。", "WARN")
+            # SFTP 拷贝会丢掉 +x；成功后用 SSH 把两边可执行位对齐
+            preserve_exec = cfg.get("preserve_exec", True)
+            if preserve_exec is False or str(preserve_exec).strip().lower() in (
+                "0",
+                "false",
+                "no",
+                "off",
+            ):
+                log("已关闭 preserve_exec，跳过可执行权限对齐")
+            else:
+                reconcile_executable_bits(
+                    cfg, host_a, host_b, remote_root, connect_timeout, log
+                )
         else:
             diagnose_failure(log_file, code, max_delete, PROJECT_ROOT, log)
         return code

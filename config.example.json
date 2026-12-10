@@ -1,5 +1,6 @@
 {
   "conflict_mode": "b-wins",
+  "preserve_exec": true,
   "sync_dir": "sync",
   "max_delete_pct": 25,
   "connect_timeout_sec": 10,

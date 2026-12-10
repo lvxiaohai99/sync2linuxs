@@ -17,6 +17,7 @@ sync2linuxs/
 ├── logs/                  # 运行日志
 ├── dev_hub/               # 本机 MCP：B 开发 → A 部署 C / 采日志（B↔C 不通时用）
 ├── pc_jump/               # 旧：B 经 PC 跳 C（需 B 能连回 PC）
+├── plugin_export_helper/  # Chrome 扩展：把已安装/商店扩展导出到本机
 └── scripts/
     ├── sync.py            # 跨平台核心（所有入口最终都调它）
     ├── windows/           # Windows 专用
@@ -186,6 +187,7 @@ python scripts/sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
 - [dev_hub/docs/DESIGN.md](dev_hub/docs/DESIGN.md) — 实现方案（拓扑、工具面、为何在 A 跑）  
 - [dev_hub/docs/DEPLOY.md](dev_hub/docs/DEPLOY.md) — **MCP / Cursor 部署与配置**（相对路径、跨平台）  
 - [pc_jump/README.md](pc_jump/README.md) — 旧跳板方案（需 B 能连回 PC）  
+- [plugin_export_helper/README.md](plugin_export_helper/README.md) — Chrome 插件本地导出助手（安装与使用）  
 - [docs/syncignore.md](docs/syncignore.md) — 排除规则说明  
 - [docs/testing.md](docs/testing.md) — 测试步骤  
 - [docs/design.md](docs/design.md) — 早期方案设计（参考）  

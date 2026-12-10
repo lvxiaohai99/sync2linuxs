@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>插件本地导出助手</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div>
+        <h1>插件本地导出助手</h1>
+        <p class="sub">把已安装或商店里的扩展保存到本机下载文件夹</p>
+      </div>
+    </header>
+
+    <section class="panel" aria-label="按 ID 或链接下载">
+      <label class="label" for="storeInput">商店链接或扩展 ID</label>
+      <div class="row">
+        <input
+          id="storeInput"
+          type="text"
+          placeholder="粘贴 chromewebstore 链接，或 32 位 ID"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button id="btnFetch" class="btn primary" type="button">下载</button>
+      </div>
+      <p class="hint">
+        在
+        <a
+          href="https://chromewebstore.google.com/"
+          target="_blank"
+          rel="noopener"
+          >Chrome 应用商店</a
+        >
+        搜索扩展，复制地址栏链接粘贴到这里即可保存，不必先安装。
+      </p>
+    </section>
+
+    <section class="toolbar" aria-label="列表操作">
+      <input
+        id="filterInput"
+        type="search"
+        placeholder="筛选已安装扩展名称…"
+        autocomplete="off"
+      />
+      <select id="formatSelect" title="保存格式" aria-label="保存格式">
+        <option value="zip" selected>ZIP（可解压查看）</option>
+        <option value="crx">CRX（原始安装包）</option>
+      </select>
+      <button id="btnExportSelected" class="btn" type="button" disabled>
+        导出勾选
+      </button>
+      <button id="btnExportAll" class="btn" type="button">全部导出</button>
+      <button id="btnRefresh" class="btn ghost" type="button">刷新</button>
+    </section>
+
+    <div id="status" class="status" role="status" aria-live="polite" hidden></div>
+
+    <section class="list-wrap">
+      <div class="list-head">
+        <label class="check-all">
+          <input id="checkAll" type="checkbox" />
+          <span>全选可导出项</span>
+        </label>
+        <span id="countLabel" class="count">0 个</span>
+      </div>
+      <ul id="extList" class="ext-list"></ul>
+    </section>
+
+    <footer class="foot">
+      文件默认保存在「下载 / plugin_export_helper /」。仅开发者模式加载、不在商店的扩展无法在线打包导出。
+    </footer>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

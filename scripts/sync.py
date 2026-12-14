@@ -59,6 +59,15 @@ def load_config() -> Dict[str, Any]:
     return cfg
 
 
+def save_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> Path:
+    """把配置写回 config.json（GUI / 脚本共用）。"""
+    dest = path or CONFIG_PATH
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    dest.write_text(text, encoding="utf-8")
+    return dest
+
+
 def detect_os() -> str:
     if sys.platform.startswith("win"):
         return "windows"
@@ -357,7 +366,7 @@ def clear_stale_rclone_locks(state_dir: Path, log) -> None:
                 pass
 
 
-def make_logger(log_file: Path):
+def make_logger(log_file: Path, callback=None):
     log_file.parent.mkdir(parents=True, exist_ok=True)
 
     def log(msg: str, level: str = "INFO") -> None:
@@ -365,64 +374,222 @@ def make_logger(log_file: Path):
         with log_file.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
         print(line)
+        if callback:
+            try:
+                callback(line, level)
+            except Exception:
+                pass
 
     return log
 
 
-def diagnose_failure(log_file: Path, code: int, max_delete: int, project_root: Path, log) -> None:
-    """根据 rclone ERROR/NOTICE 行给出人话提示。"""
+# GUI / CLI 可读的最近一次失败指引（diagnose_failure 写入）
+LAST_FAILURE_HINT: Optional[Dict[str, Any]] = None
+
+
+def get_last_failure_hint() -> Optional[Dict[str, Any]]:
+    return LAST_FAILURE_HINT
+
+
+def _set_failure_hint(title: str, reason: str, actions: List[str], kind: str = "") -> Dict[str, Any]:
+    global LAST_FAILURE_HINT
+    msg_lines = [reason, "", "请按下面操作："]
+    for i, a in enumerate(actions, 1):
+        msg_lines.append(f"  {i}. {a}")
+    hint = {
+        "kind": kind,
+        "title": title,
+        "reason": reason,
+        "actions": actions,
+        "message": "\n".join(msg_lines),
+    }
+    LAST_FAILURE_HINT = hint
+    return hint
+
+
+def diagnose_failure(
+    log_file: Path,
+    code: int,
+    max_delete: int,
+    project_root: Path,
+    log,
+    path: Optional[str] = None,
+    mirror: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """根据 rclone ERROR/NOTICE 给出人话原因 + 可执行操作；返回 hint 供 GUI 弹窗。"""
+    global LAST_FAILURE_HINT
+    LAST_FAILURE_HINT = None
+
     err_lines: List[str] = []
     if log_file.exists():
         lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
-        err_lines = [ln for ln in lines[-120:] if " ERROR:" in ln or " NOTICE:" in ln]
+        # rclone 日志是 "ERROR :" / "NOTICE :"（冒号前有空格）；旧版也可能无空格
+        err_lines = [
+            ln
+            for ln in lines[-200:]
+            if " ERROR:" in ln or " ERROR :" in ln or " NOTICE:" in ln or " NOTICE :" in ln
+        ]
     err_text = "\n".join(err_lines)
+    os_name = detect_os()
+    sub = (path or "").strip().strip("/")
+    path_disp = sub or "(整仓)"
+    mirror_mode = ""
+    try:
+        mirror_mode = normalize_mirror(mirror) if mirror else ""
+    except ValueError:
+        mirror_mode = (mirror or "").strip().lower()
+
+    def _mirror_cmds() -> Tuple[str, str]:
+        """返回 (powershell/gui 说明用命令, unix 命令)。"""
+        m = mirror_mode or "a-to-b"
+        if os_name == "windows":
+            if sub:
+                cli = (
+                    f'.\\scripts\\windows\\sync.ps1 -Path {sub} -Mirror {m} -ForceLargeDelete'
+                )
+                py = f'python scripts\\sync.py --path {sub} --mirror {m} --force'
+            else:
+                cli = f'.\\scripts\\windows\\sync.ps1 -Mirror {m} -ForceLargeDelete'
+                py = f'python scripts\\sync.py --mirror {m} --force'
+        else:
+            sh = "macos" if os_name == "macos" else "linux"
+            if sub:
+                cli = f'./scripts/{sh}/sync.sh --path {sub} --mirror {m} --force'
+                py = f'python scripts/sync.py --path {sub} --mirror {m} --force'
+            else:
+                cli = f'./scripts/{sh}/sync.sh --mirror {m} --force'
+                py = f'python scripts/sync.py --mirror {m} --force'
+        return cli, py
+
+    def _emit(hint: Dict[str, Any]) -> Dict[str, Any]:
+        log(hint["reason"], "WARN")
+        print("")
+        print("=" * 60)
+        print(f"  {hint['title']}")
+        print("=" * 60)
+        print(hint["reason"])
+        print("")
+        print("请按下面操作：")
+        for i, a in enumerate(hint["actions"], 1):
+            print(f"  {i}. {a}")
+        print("=" * 60)
+        for a in hint["actions"]:
+            log(f"操作建议: {a}", "WARN")
+        return hint
 
     if "too many deletes" in err_text or "max-delete threshold reached" in err_text:
-        os_name = detect_os()
-        if "max-delete threshold reached" in err_text:
-            # rclone sync：--max-delete 是文件个数
-            tip = (
-                f'./sync.ps1 -Path <目录> -Mirror a-to-b -ForceLargeDelete'
-                if os_name == "windows"
-                else './sync.sh --path <目录> --mirror a-to-b --force'
+        if "max-delete threshold reached" in err_text or mirror_mode:
+            # rclone sync 单向：--max-delete 是文件个数
+            cli, py = _mirror_cmds()
+            gui_tip = (
+                f'GUI：范围确认 path={path_disp}，选「镜像 {mirror_mode or "a-to-b"}」，'
+                f'勾选「Force 大批量删除」，再点执行'
             )
-            log("单向覆盖中止：删除个数达到上限（sync 的 --max-delete 是「个数」不是百分比）。", "WARN")
-            print("")
-            print("=" * 60)
-            print("  单向覆盖删除保护触发")
-            print("=" * 60)
-            print("请确认要用源端覆盖目标端后执行：")
-            print(f"  {tip}")
-            print("=" * 60)
+            hint = _set_failure_hint(
+                "单向覆盖删除保护触发",
+                f"镜像 {path_disp} 时，目标端需要删除的文件超过上限"
+                f"（当前最多删 {max(int(max_delete), 25)} 个），已安全中止。",
+                [
+                    gui_tip,
+                    f"命令行：{cli}",
+                    f"或：{py}",
+                ],
+                kind="max_delete_mirror",
+            )
+            return _emit(hint)
+
+        if os_name == "windows":
+            force_cmd = (
+                f'powershell -ExecutionPolicy Bypass -File '
+                f'"{project_root / "scripts" / "windows" / "sync-force.ps1"}"'
+            )
+            if sub:
+                force_cmd += f' -Path {sub}'
+        elif os_name == "macos":
+            force_cmd = f'"{project_root / "scripts" / "macos" / "sync-force.sh"}"'
+            if sub:
+                force_cmd += f" --path {sub}"
         else:
-            if os_name == "windows":
-                force_cmd = (
-                    f'powershell -ExecutionPolicy Bypass -File '
-                    f'"{project_root / "scripts" / "windows" / "sync-force.ps1"}"'
-                )
-            elif os_name == "macos":
-                force_cmd = f'"{project_root / "scripts" / "macos" / "sync-force.sh"}"'
-            else:
-                force_cmd = f'"{project_root / "scripts" / "linux" / "sync-force.sh"}"'
-            log(f"同步已安全中止：触发 --max-delete {max_delete}% 删除保护。两端都未按这次计划改动。", "WARN")
-            print("")
-            print("=" * 60)
-            print("  删除保护已触发（too many deletes）")
-            print("=" * 60)
-            print("若确认就是要大删、另一端也要跟上，请手动执行：")
-            print(f"  {force_cmd}")
-            print("=" * 60)
-            log(f"手动强制同步命令: {force_cmd}", "WARN")
-    elif "prior lock file found" in err_text:
-        log("同步失败：存在 bisync 锁文件。若无其他同步在跑，重新执行会尝试清除僵死锁。", "ERROR")
-    elif "is a file not a directory" in err_text or "partial file rename" in err_text:
-        log(f"同步致命失败（退出码 {code}）：路径类型冲突或 *.partial 重命名失败。", "ERROR")
-    elif any(x in err_text for x in ("connection lost", "i/o timeout", "couldn't connect SSH", "Dial failed", "wsarecv")):
-        log(f"同步失败（退出码 {code}）：SSH/SFTP 断线或超时。下周期重试；可检查多 IP 与网络。", "ERROR")
-    elif code in (2, 7):
-        log(f"同步中止：rclone 退出码 {code}，未做破坏性操作，下周期重试", "WARN")
-    else:
-        log(f"同步失败：rclone 退出码 {code}，详见日志", "ERROR")
+            force_cmd = f'"{project_root / "scripts" / "linux" / "sync-force.sh"}"'
+            if sub:
+                force_cmd += f" --path {sub}"
+        hint = _set_failure_hint(
+            "双向同步删除保护触发",
+            f"范围 {path_disp} 触发 --max-delete {max_delete}% 保护，两端未按本次计划大删。",
+            [
+                "若确认另一端也要跟上大批量删除：",
+                f"执行：{force_cmd}",
+                "或 GUI 勾选 Force 后重试（双向同步）",
+            ],
+            kind="max_delete_bisync",
+        )
+        return _emit(hint)
+
+    if "prior lock file found" in err_text:
+        hint = _set_failure_hint(
+            "同步锁冲突",
+            "检测到 rclone bisync 锁文件，可能另有同步在跑，或上次异常退出留下僵死锁。",
+            [
+                "确认没有其他 sync/GUI 正在同步",
+                "再点一次「执行」或重新运行同步（脚本会尝试清僵死锁）",
+                f"仍不行可删锁目录后重试（见日志 state 目录）",
+            ],
+            kind="lock",
+        )
+        return _emit(hint)
+
+    if "is a file not a directory" in err_text or "partial file rename" in err_text:
+        hint = _set_failure_hint(
+            "路径类型冲突",
+            f"退出码 {code}：一端是文件、另一端是目录，或 *.partial 重命名失败（范围 {path_disp}）。",
+            [
+                "到两边服务器检查该路径是文件还是目录，先手工对齐类型",
+                "清理残留的 *.partial 文件后再同步",
+                "必要时对该路径做一次镜像覆盖（确认后勾 Force）",
+            ],
+            kind="path_conflict",
+        )
+        return _emit(hint)
+
+    if any(
+        x in err_text
+        for x in ("connection lost", "i/o timeout", "couldn't connect SSH", "Dial failed", "wsarecv")
+    ):
+        hint = _set_failure_hint(
+            "网络/SSH 中断",
+            f"退出码 {code}：SSH/SFTP 断线或超时（范围 {path_disp}）。",
+            [
+                "GUI 点「连接/刷新」确认 A/B 可达",
+                "检查 config.json 里 hosts 多 IP、VPN/内网是否通",
+                "网络稳定后对同一 path 再执行一次即可",
+            ],
+            kind="network",
+        )
+        return _emit(hint)
+
+    if code in (2, 7):
+        hint = _set_failure_hint(
+            f"rclone 退出码 {code}",
+            f"同步中止（范围 {path_disp}），通常未完成破坏性删除。详见 logs/。",
+            [
+                "查看下方日志或 logs/bisync-*.log 中的 ERROR 行",
+                "若是删除保护，勾选 Force 后重试镜像",
+                "若是网络问题，连通后再重试",
+            ],
+            kind="rclone_abort",
+        )
+        return _emit(hint)
+
+    hint = _set_failure_hint(
+        f"同步失败（退出码 {code}）",
+        f"范围 {path_disp} 同步失败，未能自动归类原因。",
+        [
+            "打开 logs/bisync-*.log 查看末尾 ERROR",
+            "把 ERROR 关键信息对照网络/权限/磁盘空间排查后重试",
+        ],
+        kind="unknown",
+    )
+    return _emit(hint)
 
 
 def build_remote_path(remote: str, host: str, sync_dir: str) -> str:
@@ -564,6 +731,10 @@ def write_rclone_config(
             "shell_type = unix",
             "md5sum_command = md5sum",
             "sha1sum_command = sha1sum",
+            # 默认 SFTP 会「跟随」符号链接并当成普通文件拷贝，从而搞坏链接。
+            # skip_links=true：列表时跳过 symlink，交给同步后的 SSH 对齐去维护真实链接。
+            "skip_links = true",
+            "set_modtime = true",
             "",
         ]
         blocks.append("\n".join(lines))
@@ -571,6 +742,16 @@ def write_rclone_config(
     conf_path.write_text("\n".join(blocks), encoding="utf-8")
     log(f"已更新 rclone 配置: {conf_path}")
     return conf_path
+
+
+def cfg_flag_on(cfg: Dict[str, Any], key: str, default: bool = True) -> bool:
+    """读取 config 里的开关；缺省按 default。"""
+    if key not in cfg:
+        return default
+    val = cfg.get(key)
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() not in ("0", "false", "no", "off", "")
 
 
 def _find_ssh_exe() -> Optional[str]:
@@ -599,15 +780,6 @@ def ssh_exec(
     password = (server.get("password") or "").strip()
     label = server.get("label") or server.get("remote") or "?"
     key_path = expand_path(key) if key else None
-    # Windows 默认 GBK 读管道会炸；统一按 UTF-8，坏字节替换掉
-    run_kw = {
-        "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "check": False,
-    }
-
     # 1) 有可用私钥 → OpenSSH（跨平台、无额外依赖）
     if key_path and key_path.exists():
         ssh_bin = _find_ssh_exe()
@@ -628,10 +800,25 @@ def ssh_exec(
             f"{user}@{host}",
             remote_cmd,
         ]
+        # 有 stdin 时必须用二进制写入：Windows 在 text 模式下会把 \n 变成 \r\n，
+        # 导致远端 ln -s 目标带 \r，git 会显示大量「符号链接被修改」。
+        if stdin_data is not None:
+            proc = subprocess.run(
+                cmd,
+                input=stdin_data.encode("utf-8"),
+                capture_output=True,
+                check=False,
+            )
+            out = (proc.stdout or b"").decode("utf-8", errors="replace")
+            err = (proc.stderr or b"").decode("utf-8", errors="replace")
+            return int(proc.returncode), out, err
         proc = subprocess.run(
             cmd,
-            input=stdin_data if stdin_data is not None else None,
-            **run_kw,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
         )
         return int(proc.returncode), proc.stdout or "", proc.stderr or ""
 
@@ -710,27 +897,24 @@ def apply_remote_executables(
     log,
 ) -> int:
     """
-    在远端对给定相对路径 chmod u+x，并再给常见脚本后缀补一次可执行位。
+    在远端对给定相对路径 chmod u+x。
+    只处理「源端/并集里已经是 +x」的路径，不再对所有 *.sh 兜底加 +x
+    （否则会把仓库里记成 100644 的脚本改成 100755，git status 一片红）。
     路径列表经 SSH stdin 传入，避免 Windows「文件名或扩展名太长」(WinError 206)。
     """
     root = remote_root.strip("/")
     payload = "\n".join(sorted(p for p in rel_paths if p and "\n" not in p and "\x00" not in p))
-    # 远端：先读 stdin 路径列表，再对 *.sh 等兜底。命令行本身很短。
-    # 注意：路径列表走 stdin；这里命令行保持短。find 用进程替换，避免管道子 shell 弄丢计数。
     remote_cmd = _remote_bash(
         f"""
 set +e
 cd "$HOME/{root}" || exit 1
 n=0
 while IFS= read -r f; do
+  f=${{f%$'\\r'}}
   [ -n "$f" ] || continue
   [ -f "$f" ] || continue
   chmod u+x -- "$f" 2>/dev/null && n=$((n+1))
 done
-while IFS= read -r f; do
-  [ -n "$f" ] || continue
-  chmod u+x -- "$f" 2>/dev/null && n=$((n+1))
-done < <(find . -type f \\( -name '*.sh' -o -name '*.bash' -o -name '*.zsh' -o -name '*.ksh' -o -name '*.command' \\) ! -path '*/.git/objects/*' ! -perm -u=x -print 2>/dev/null | sed 's|^\\./||')
 echo "$n"
 """.strip()
     )
@@ -758,42 +942,289 @@ def reconcile_executable_bits(
     remote_root: str,
     connect_timeout: float,
     log,
+    mirror: str = "",
 ) -> None:
     """
     rclone SFTP 不会保留 Unix 可执行位。同步成功后：
-    1) 收集 A/B 上已有 +x 的文件，取并集，两边都 chmod u+x（谁有就传给谁）
+    1) 收集 A/B 上已有 +x 的文件；双向取并集两边 chmod；镜像只按源端写目标端
     2) 再对 *.sh 等脚本后缀做兜底 +x
     """
     servers = cfg["servers"]
     server_a = servers["A"]
     server_b = servers["B"]
+    mirror_mode = (mirror or "").strip().lower()
     log(f"对齐可执行权限（范围: {remote_root}）…")
 
     try:
-        exec_a = list_remote_executables(server_a, host_a, remote_root, connect_timeout, log)
-        exec_b = list_remote_executables(server_b, host_b, remote_root, connect_timeout, log)
+        if mirror_mode == "a-to-b":
+            exec_a = list_remote_executables(
+                server_a, host_a, remote_root, connect_timeout, log
+            )
+            exec_b = set()
+            wanted = exec_a
+            log(f"镜像 A→B：只按 A 的 {len(wanted)} 个可执行文件对齐（不合并 B）")
+        elif mirror_mode == "b-to-a":
+            exec_b = list_remote_executables(
+                server_b, host_b, remote_root, connect_timeout, log
+            )
+            exec_a = set()
+            wanted = exec_b
+            log(f"镜像 B→A：只按 B 的 {len(wanted)} 个可执行文件对齐（不合并 A）")
+        else:
+            exec_a = list_remote_executables(
+                server_a, host_a, remote_root, connect_timeout, log
+            )
+            exec_b = list_remote_executables(
+                server_b, host_b, remote_root, connect_timeout, log
+            )
+            wanted = exec_a | exec_b
+            only_a = exec_a - exec_b
+            only_b = exec_b - exec_a
+            log(
+                f"可执行文件：A={len(exec_a)} B={len(exec_b)} 并集={len(wanted)}"
+                f"（仅 A 有 {len(only_a)}，仅 B 有 {len(only_b)}）"
+            )
     except Exception as exc:
         log(f"读取可执行位失败，已跳过权限对齐: {exc}", "WARN")
         return
 
-    union = exec_a | exec_b
-    only_a = exec_a - exec_b
-    only_b = exec_b - exec_a
-    log(
-        f"可执行文件：A={len(exec_a)} B={len(exec_b)} 并集={len(union)}"
-        f"（仅 A 有 {len(only_a)}，仅 B 有 {len(only_b)}；另会对 *.sh 等做兜底）"
-    )
-
     try:
-        n_a = apply_remote_executables(
-            server_a, host_a, remote_root, union, connect_timeout, log
-        )
-        n_b = apply_remote_executables(
-            server_b, host_b, remote_root, union, connect_timeout, log
-        )
-        log(f"可执行权限已对齐 ✔（A 处理约 {n_a} 次，B 处理约 {n_b} 次）")
+        if mirror_mode == "a-to-b":
+            n_b = apply_remote_executables(
+                server_b, host_b, remote_root, wanted, connect_timeout, log
+            )
+            log(f"可执行权限已对齐 ✔（仅写 B，约 {n_b} 次；未改 A）")
+        elif mirror_mode == "b-to-a":
+            n_a = apply_remote_executables(
+                server_a, host_a, remote_root, wanted, connect_timeout, log
+            )
+            log(f"可执行权限已对齐 ✔（仅写 A，约 {n_a} 次；未改 B）")
+        else:
+            n_a = apply_remote_executables(
+                server_a, host_a, remote_root, wanted, connect_timeout, log
+            )
+            n_b = apply_remote_executables(
+                server_b, host_b, remote_root, wanted, connect_timeout, log
+            )
+            log(f"可执行权限已对齐 ✔（A 处理约 {n_a} 次，B 处理约 {n_b} 次）")
     except Exception as exc:
         log(f"写入可执行位失败（文件内容已同步，仅权限可能仍缺 +x）: {exc}", "WARN")
+
+
+def list_remote_symlinks(
+    server: Dict[str, Any],
+    host: str,
+    remote_root: str,
+    connect_timeout: float,
+    log,
+) -> Dict[str, Tuple[str, float]]:
+    """
+    列出远端符号链接：相对路径 → (目标, mtime秒)。
+    不含 .git/objects（对象库噪声大且无业务意义）。
+    """
+    root = remote_root.strip("/")
+    script = (
+        f'cd "$HOME/{root}" 2>/dev/null || exit 0; '
+        f"find . -type l ! -path '*/.git/objects/*' -printf '%P\\t%l\\t%T@\\n' 2>/dev/null"
+    )
+    code, out, err = ssh_exec(
+        server, host, _remote_bash(script), connect_timeout, log
+    )
+    if code != 0:
+        raise RuntimeError(f"列出符号链接失败 (exit {code}): {err.strip() or out.strip()}")
+    result: Dict[str, Tuple[str, float]] = {}
+    for line in out.splitlines():
+        if not line.strip() or "\t" not in line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        rel = parts[0].strip().replace("\\", "/")
+        target = parts[1]
+        if not rel or target is None or "\n" in target:
+            continue
+        mtime = 0.0
+        if len(parts) >= 3:
+            try:
+                mtime = float(parts[2])
+            except ValueError:
+                mtime = 0.0
+        result[rel] = (target, mtime)
+    return result
+
+
+def merge_symlink_maps(
+    map_a: Dict[str, Tuple[str, float]],
+    map_b: Dict[str, Tuple[str, float]],
+    conflict_mode: str,
+) -> Dict[str, str]:
+    """按冲突策略合并两边符号链接，返回 path → target。"""
+    mode = (conflict_mode or "newer").strip().lower()
+    out: Dict[str, str] = {}
+    for path in set(map_a) | set(map_b):
+        in_a = path in map_a
+        in_b = path in map_b
+        if in_a and not in_b:
+            out[path] = map_a[path][0]
+            continue
+        if in_b and not in_a:
+            out[path] = map_b[path][0]
+            continue
+        ta, ma = map_a[path]
+        tb, mb = map_b[path]
+        if ta == tb:
+            out[path] = ta
+        elif mode == "a-wins":
+            out[path] = ta
+        elif mode == "b-wins":
+            out[path] = tb
+        else:
+            # newer / keep-both：目标不一致时取较新一侧
+            out[path] = ta if ma >= mb else tb
+    return out
+
+
+def apply_remote_symlinks(
+    server: Dict[str, Any],
+    host: str,
+    remote_root: str,
+    links: Dict[str, str],
+    connect_timeout: float,
+    log,
+) -> int:
+    """
+    在远端重建符号链接。stdin 每行：相对路径<TAB>目标。
+    若路径上已是普通文件（旧同步跟丢链接时常见），会删掉文件再 ln -s。
+    不会对真实目录做 rm -rf。
+    """
+    root = remote_root.strip("/")
+    lines_out: List[str] = []
+    for path, target in sorted(links.items()):
+        if not path or "\t" in path or "\n" in path or "\r" in path:
+            continue
+        if target is None or "\t" in target or "\n" in target or "\r" in target:
+            continue
+        lines_out.append(f"{path}\t{target}")
+    payload = "\n".join(lines_out)
+    remote_cmd = _remote_bash(
+        f"""
+set +e
+cd "$HOME/{root}" || exit 1
+n=0
+while IFS=$'\\t' read -r path target; do
+  path=${{path%$'\\r'}}
+  target=${{target%$'\\r'}}
+  [ -n "$path" ] || continue
+  [ -n "$target" ] || continue
+  dir=$(dirname -- "$path")
+  [ "$dir" = "." ] || mkdir -p -- "$dir" 2>/dev/null
+  if [ -L "$path" ]; then
+    cur=$(readlink -- "$path" 2>/dev/null || true)
+    if [ "$cur" = "$target" ]; then
+      continue
+    fi
+    rm -f -- "$path" 2>/dev/null
+  elif [ -f "$path" ]; then
+    # 以前被 rclone 跟成普通文件的，恢复成链接
+    rm -f -- "$path" 2>/dev/null
+  elif [ -e "$path" ]; then
+    # 真实目录或其他特殊文件：不动
+    continue
+  fi
+  ln -sfn -- "$target" "$path" 2>/dev/null && n=$((n+1))
+done
+echo "$n"
+""".strip()
+    )
+    code, out, err = ssh_exec(
+        server,
+        host,
+        remote_cmd,
+        connect_timeout,
+        log,
+        stdin_data=payload + ("\n" if payload else ""),
+    )
+    if code != 0:
+        raise RuntimeError(f"重建符号链接失败 (exit {code}): {err.strip() or out.strip()}")
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    try:
+        return int(lines[-1]) if lines else 0
+    except ValueError:
+        return 0
+
+
+def reconcile_symlinks(
+    cfg: Dict[str, Any],
+    host_a: str,
+    host_b: str,
+    remote_root: str,
+    connect_timeout: float,
+    conflict_mode: str,
+    log,
+    mirror: str = "",
+) -> None:
+    """
+    rclone 稳定版 SFTP 不能在两端之间保留「真实符号链接」。
+    同步成功后用 SSH 收集两边链接并重建，避免被跟成普通文件。
+
+    mirror=a-to-b / b-to-a 时只按源端链接对齐（否则会把目标端上万条旧链接合进来，收尾极慢）。
+    """
+    servers = cfg["servers"]
+    server_a = servers["A"]
+    server_b = servers["B"]
+    mirror_mode = (mirror or "").strip().lower()
+    log(f"对齐符号链接（范围: {remote_root}）…")
+
+    try:
+        if mirror_mode == "a-to-b":
+            map_a = list_remote_symlinks(server_a, host_a, remote_root, connect_timeout, log)
+            map_b = {}
+            merged = {p: t for p, (t, _) in map_a.items()}
+            log(f"镜像 A→B：只按 A 的 {len(merged)} 个符号链接对齐（不合并 B）")
+        elif mirror_mode == "b-to-a":
+            map_b = list_remote_symlinks(server_b, host_b, remote_root, connect_timeout, log)
+            map_a = {}
+            merged = {p: t for p, (t, _) in map_b.items()}
+            log(f"镜像 B→A：只按 B 的 {len(merged)} 个符号链接对齐（不合并 A）")
+        else:
+            map_a = list_remote_symlinks(server_a, host_a, remote_root, connect_timeout, log)
+            map_b = list_remote_symlinks(server_b, host_b, remote_root, connect_timeout, log)
+            merged = merge_symlink_maps(map_a, map_b, conflict_mode)
+            log(
+                f"符号链接：A={len(map_a)} B={len(map_b)} 合并后={len(merged)}"
+                f"（冲突策略 {conflict_mode}）"
+            )
+    except Exception as exc:
+        log(f"读取符号链接失败，已跳过链接对齐: {exc}", "WARN")
+        return
+
+    if not merged:
+        log("无符号链接需要对齐")
+        return
+
+    try:
+        # 镜像只写目标端，避免把目标侧多出来的链接/目录结构写回源端
+        # （此前 a-to-b 合并 B 后写回 A，会在 A 上冒出 dependencies/install/ 等）
+        if mirror_mode == "a-to-b":
+            n_b = apply_remote_symlinks(
+                server_b, host_b, remote_root, merged, connect_timeout, log
+            )
+            log(f"符号链接已对齐 ✔（仅写 B，新建/更新 {n_b}；未改 A）")
+        elif mirror_mode == "b-to-a":
+            n_a = apply_remote_symlinks(
+                server_a, host_a, remote_root, merged, connect_timeout, log
+            )
+            log(f"符号链接已对齐 ✔（仅写 A，新建/更新 {n_a}；未改 B）")
+        else:
+            n_a = apply_remote_symlinks(
+                server_a, host_a, remote_root, merged, connect_timeout, log
+            )
+            n_b = apply_remote_symlinks(
+                server_b, host_b, remote_root, merged, connect_timeout, log
+            )
+            log(f"符号链接已对齐 ✔（A 新建/更新 {n_a}，B 新建/更新 {n_b}）")
+    except Exception as exc:
+        log(f"写入符号链接失败（文件内容已同步，链接可能仍不一致）: {exc}", "WARN")
 
 
 def normalize_mirror(mirror: Optional[str]) -> str:
@@ -819,6 +1250,561 @@ def normalize_mirror(mirror: Optional[str]) -> str:
     return aliases[raw]
 
 
+def probe_hosts(
+    cfg: Dict[str, Any], log
+) -> Tuple[Optional[str], Optional[str]]:
+    """探测 A/B 可达 IP，返回 (host_a, host_b)。"""
+    servers = cfg["servers"]
+    connect_timeout = float(cfg.get("connect_timeout_sec") or 10)
+    host_a = pick_reachable_host(
+        servers["A"].get("label") or "A",
+        list(servers["A"].get("hosts") or []),
+        int(servers["A"].get("port") or 22),
+        connect_timeout,
+        log,
+    )
+    host_b = pick_reachable_host(
+        servers["B"].get("label") or "B",
+        list(servers["B"].get("hosts") or []),
+        int(servers["B"].get("port") or 22),
+        connect_timeout,
+        log,
+    )
+    return host_a, host_b
+
+
+def list_remote_dir(
+    cfg: Dict[str, Any],
+    side: str,
+    host: str,
+    rel_path: str = "",
+    rclone: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """
+    列出远端 sync 下某相对路径的一层条目。
+    返回 [{"name", "is_dir", "size", "modtime"}, ...]，目录在前。
+    """
+    side = side.upper()
+    if side not in ("A", "B"):
+        raise ValueError(f"side 必须是 A 或 B，收到: {side}")
+    srv = cfg["servers"][side]
+    sync_dir = cfg.get("sync_dir") or "sync"
+    sub = normalize_subpath(rel_path) if rel_path else ""
+    remote_root = join_sync_path(sync_dir, sub)
+    remote_spec = build_remote_path(srv["remote"], host, remote_root)
+    rclone = rclone or find_rclone(cfg, auto_download=False)
+
+    cmd = [
+        str(rclone),
+        "lsf",
+        remote_spec,
+        "--format",
+        "pst",
+        "--separator",
+        "|",
+        "--dir-slash",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"列出服务器{side} 目录失败: {err or f'exit {proc.returncode}'}")
+
+    entries: List[Dict[str, Any]] = []
+    for raw in (proc.stdout or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        parts = line.split("|")
+        name = (parts[0] if parts else "").strip()
+        if not name or name in (".", ".."):
+            continue
+        is_dir = name.endswith("/")
+        name = name.rstrip("/")
+        size_s = parts[1].strip() if len(parts) > 1 else ""
+        mtime = parts[2].strip() if len(parts) > 2 else ""
+        try:
+            size = int(size_s) if size_s and not is_dir else 0
+        except ValueError:
+            size = 0
+        entries.append({"name": name, "is_dir": is_dir, "size": size, "modtime": mtime})
+
+    entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
+    return entries
+
+
+def remote_path_size(
+    cfg: Dict[str, Any],
+    side: str,
+    host: str,
+    rel_path: str = "",
+    rclone: Optional[Path] = None,
+    timeout: float = 120.0,
+) -> Dict[str, int]:
+    """
+    用 rclone size --json 统计远端路径体积。
+    返回 {"bytes": int, "count": int}；失败抛异常。
+    """
+    side = side.upper()
+    if side not in ("A", "B"):
+        raise ValueError(f"side 必须是 A 或 B，收到: {side}")
+    srv = cfg["servers"][side]
+    sync_dir = cfg.get("sync_dir") or "sync"
+    sub = normalize_subpath(rel_path) if rel_path else ""
+    remote_root = join_sync_path(sync_dir, sub)
+    remote_spec = build_remote_path(srv["remote"], host, remote_root)
+    rclone = rclone or find_rclone(cfg, auto_download=False)
+    cmd = [str(rclone), "size", remote_spec, "--json", "--sftp-skip-links"]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(err or f"rclone size exit {proc.returncode}")
+    data = json.loads(proc.stdout or "{}")
+    return {
+        "bytes": int(data.get("bytes") or 0),
+        "count": int(data.get("count") or 0),
+    }
+
+
+def _strip_rclone_log_file_args(cmd: List[str]) -> List[str]:
+    """去掉 --log-file <path>，改由本进程捕获输出。"""
+    out: List[str] = []
+    skip_next = False
+    for arg in cmd:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg == "--log-file":
+            skip_next = True
+            continue
+        if arg.startswith("--log-file="):
+            continue
+        out.append(arg)
+    return out
+
+
+def parse_rclone_progress(line: str) -> Optional[Dict[str, Any]]:
+    """
+    解析 rclone 进度行。支持：
+      - --stats-one-line 文本
+      - --use-json-log 含 stats 的 JSON
+    返回 {percent, bytes, total, speed, eta, text} 或 None。
+    """
+    import re
+
+    text = (line or "").strip()
+    if not text:
+        return None
+
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        stats = obj.get("stats")
+        if not isinstance(stats, dict):
+            return None
+        done = int(stats.get("bytes") or 0)
+        total = int(stats.get("totalBytes") or 0)
+        pct = int(round(100.0 * done / total)) if total > 0 else -1
+        speed = ""
+        eta = ""
+        sp = stats.get("speed")
+        if isinstance(sp, (int, float)) and sp > 0:
+            speed = f"{_human_bytes(float(sp))}/s"
+        et = stats.get("eta")
+        if isinstance(et, (int, float)) and et >= 0:
+            eta = _human_eta(float(et))
+        return {
+            "percent": pct,
+            "bytes": done,
+            "total": total,
+            "speed": speed,
+            "eta": eta,
+            "text": obj.get("msg") or text,
+        }
+
+    # Transferred: 10 MiB / 100 MiB, 10%, 1.0 MiB/s, ETA 1m30s
+    m = re.search(
+        r"Transferred:\s+([^/]+)/\s*([^,]+),\s*(\d+)%(?:,\s*([^,]+))?(?:,\s*ETA\s+(\S+))?",
+        text,
+        re.IGNORECASE,
+    )
+    if not m:
+        # 有时只有 Checks 阶段：Checks:  100 / 100, 100%
+        m2 = re.search(r"Checks:\s+(\d+)\s*/\s*(\d+),\s*(\d+)%", text, re.IGNORECASE)
+        if m2:
+            return {
+                "percent": int(m2.group(3)),
+                "bytes": 0,
+                "total": 0,
+                "speed": "",
+                "eta": "",
+                "text": text,
+                "checks": (int(m2.group(1)), int(m2.group(2))),
+            }
+        return None
+    pct = int(m.group(3))
+    speed = (m.group(4) or "").strip()
+    eta = (m.group(5) or "").strip()
+    # 若第 4 段其实是 "ETA xxx"（无速度时）
+    if speed.upper().startswith("ETA "):
+        eta = speed[4:].strip()
+        speed = ""
+    return {
+        "percent": pct,
+        "bytes": 0,
+        "total": 0,
+        "speed": speed,
+        "eta": eta,
+        "text": text,
+        "transferred_label": f"{m.group(1).strip()} / {m.group(2).strip()}",
+    }
+
+
+def _human_bytes(n: float) -> str:
+    units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    x = float(n)
+    for u in units:
+        if x < 1024 or u == units[-1]:
+            return f"{int(x)} {u}" if u == "B" else f"{x:.2f} {u}"
+        x /= 1024
+    return f"{n:.0f} B"
+
+
+def _human_eta(seconds: float) -> str:
+    s = max(0, int(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h:
+        return f"{h}h{m:02d}m{sec:02d}s"
+    if m:
+        return f"{m}m{sec:02d}s"
+    return f"{sec}s"
+
+
+def run_rclone_process(
+    cmd: List[str],
+    log_file: Path,
+    log,
+    progress_callback=None,
+) -> int:
+    """
+    执行 rclone。若提供 progress_callback：保留 --log-file，后台轮询日志解析进度。
+
+    说明：Windows 上把 rclone 接到 PIPE 时，Go 对非 TTY 全缓冲，stats 行可能很久
+    才刷出，界面会一直停在「启动中」。写日志文件再 tail 更可靠。
+    """
+    if not progress_callback:
+        proc = subprocess.run(cmd)
+        return int(proc.returncode)
+
+    stream_cmd = list(cmd)
+    joined = " ".join(stream_cmd)
+    if "--stats" not in joined:
+        stream_cmd += ["--stats", "1s", "--stats-one-line"]
+    elif "--stats-one-line" not in stream_cmd:
+        stream_cmd += ["--stats-one-line"]
+    if "--stats-log-level" not in joined:
+        stream_cmd += ["--stats-log-level", "INFO"]
+
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    start_pos = log_file.stat().st_size if log_file.exists() else 0
+    log("进度跟踪已开启（轮询日志；大目录比对阶段可能暂时没有百分比）")
+    try:
+        progress_callback(
+            {"percent": -1, "phase": "start", "text": "rclone 启动，正在列举/比对…"}
+        )
+    except Exception:
+        pass
+
+    proc = subprocess.Popen(stream_cmd)
+    pos = start_pos
+    last_beat = time.time()
+    saw_stats = False
+
+    def _emit(info: Dict[str, Any]) -> None:
+        nonlocal saw_stats, last_beat
+        if info.get("percent", -1) >= 0 or info.get("checks") or info.get("transferred_label"):
+            saw_stats = True
+        last_beat = time.time()
+        try:
+            progress_callback(info)
+        except Exception:
+            pass
+
+    def _consume_line(line: str) -> None:
+        info = parse_rclone_progress(line)
+        if info:
+            _emit(info)
+            return
+        # 只转发 rclone 原生 ERROR（日期格式 YYYY/MM/DD），避免把脚本已写回的
+        # 「[ERROR] …」再 log 一遍造成刷屏嵌套
+        if line.startswith("20") and " [ERROR" in line[:32]:
+            return
+        if (" ERROR:" in line or " ERROR :" in line) and "/" in line[:12]:
+            log(line, "ERROR")
+            return
+        if any(
+            k in line
+            for k in (
+                "Copied",
+                "Deleted",
+                "Checks:",
+                "Transferred:",
+                "Listed",
+                "checking",
+                "Creating",
+                "Moving",
+            )
+        ):
+            snippet = line.strip()
+            if len(snippet) > 100:
+                snippet = "…" + snippet[-100:]
+            _emit({"percent": -1, "phase": "activity", "text": snippet})
+
+    try:
+        while True:
+            ended = proc.poll() is not None
+            try:
+                with log_file.open("r", encoding="utf-8", errors="replace") as f:
+                    f.seek(pos)
+                    data = f.read()
+                    pos = f.tell()
+                if data:
+                    for line in data.splitlines():
+                        if line.strip():
+                            _consume_line(line)
+                elif not ended and not saw_stats and (time.time() - last_beat) >= 2.5:
+                    _emit(
+                        {
+                            "percent": -1,
+                            "phase": "waiting",
+                            "text": "仍在比对目录（大仓库可能要几分钟）…",
+                        }
+                    )
+            except OSError:
+                pass
+
+            if ended:
+                try:
+                    with log_file.open("r", encoding="utf-8", errors="replace") as f:
+                        f.seek(pos)
+                        for line in f.read().splitlines():
+                            if line.strip():
+                                _consume_line(line)
+                except OSError:
+                    pass
+                return int(proc.returncode or 0)
+
+            time.sleep(0.35)
+    except Exception:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        raise
+
+
+
+def normalize_transfer(mode: Optional[str]) -> str:
+    """规范化单向复制/移动：copy-a-to-b / copy-b-to-a / move-a-to-b / move-b-to-a。"""
+    if not mode:
+        return ""
+    raw = str(mode).strip().lower().replace("_", "-").replace(" ", "")
+    aliases = {
+        "copy-a-to-b": "copy-a-to-b",
+        "copy-atob": "copy-a-to-b",
+        "copy-a2b": "copy-a-to-b",
+        "copy-ab": "copy-a-to-b",
+        "copy-b-to-a": "copy-b-to-a",
+        "copy-btoa": "copy-b-to-a",
+        "copy-b2a": "copy-b-to-a",
+        "copy-ba": "copy-b-to-a",
+        "move-a-to-b": "move-a-to-b",
+        "move-atob": "move-a-to-b",
+        "move-a2b": "move-a-to-b",
+        "move-ab": "move-a-to-b",
+        "move-b-to-a": "move-b-to-a",
+        "move-btoa": "move-b-to-a",
+        "move-b2a": "move-b-to-a",
+        "move-ba": "move-b-to-a",
+    }
+    if raw not in aliases:
+        raise ValueError(
+            f"未知 transfer: {mode!r}（可选: copy-a-to-b / copy-b-to-a / move-a-to-b / move-b-to-a）"
+        )
+    return aliases[raw]
+
+
+def run_transfer(
+    transfer: str,
+    dry_run: bool = False,
+    path: Optional[str] = None,
+    no_exclude: bool = False,
+    log_callback=None,
+    progress_callback=None,
+) -> int:
+    """
+    单向复制或移动（rclone copy / move），不删目标端多余文件。
+    move 会删除源端已成功传走的文件。
+    """
+    cfg = load_config()
+    paths = cfg.get("paths") or {}
+    log_dir = PROJECT_ROOT / (paths.get("log_dir") or "logs")
+    log_file = log_dir / f"bisync-{datetime.now():%Y%m%d}.log"
+    log = make_logger(log_file, callback=log_callback)
+
+    try:
+        mode = normalize_transfer(transfer)
+    except ValueError as exc:
+        log(str(exc), "ERROR")
+        return 2
+
+    action, direction = mode.split("-", 1)  # copy | move , a-to-b | b-to-a
+    sync_dir = cfg.get("sync_dir") or "sync"
+    try:
+        subpath = normalize_subpath(path)
+        remote_root = join_sync_path(sync_dir, subpath)
+    except ValueError as exc:
+        log(str(exc), "ERROR")
+        return 2
+
+    lock = FileLock(log_dir / "bisync.lock")
+    if not lock.acquire():
+        log("另一个同步实例正在运行，本次跳过", "WARN")
+        return 0
+
+    try:
+        scope = f"子目录 {subpath}" if subpath else "整仓"
+        verb = "复制" if action == "copy" else "移动"
+        arrow = "A→B" if direction == "a-to-b" else "B→A"
+        log(f"========== {verb}开始 (范围: {scope}, 方向: {arrow}, OS: {detect_os()}) ==========")
+        if action == "move":
+            log("警告：移动会在传输成功后删除源端文件。", "WARN")
+
+        host_a, host_b = probe_hosts(cfg, log)
+        if not host_a:
+            log("服务器A 所有地址都不可达，本次跳过", "WARN")
+            return 0
+        if not host_b:
+            log("服务器B 所有地址都不可达，本次跳过", "WARN")
+            return 0
+
+        servers = cfg["servers"]
+        path_a = build_remote_path(servers["A"]["remote"], host_a, remote_root)
+        path_b = build_remote_path(servers["B"]["remote"], host_b, remote_root)
+        src, dst = (path_a, path_b) if direction == "a-to-b" else (path_b, path_a)
+
+        syncignore = PROJECT_ROOT / (paths.get("syncignore") or ".syncignore")
+        if no_exclude:
+            exclude_args: List[str] = []
+            log("已启用 --no-exclude：本次忽略 .syncignore", "WARN")
+        else:
+            exclude_args = load_excludes(syncignore, log)
+
+        rclone = find_rclone(cfg)
+        write_rclone_config(cfg, host_a, host_b, rclone, log)
+        extra = list((cfg.get("rclone") or {}).get("extra_args") or [])
+
+        cmd = [
+            str(rclone),
+            action,  # copy | move
+            src,
+            dst,
+            "--verbose",
+            "--log-file",
+            str(log_file),
+            "--create-empty-src-dirs",
+            "--contimeout",
+            str(cfg.get("contimeout") or "15s"),
+            "--timeout",
+            str(cfg.get("timeout") or "5m"),
+            "--retries",
+            str(int(cfg.get("retries") or 2)),
+            "--low-level-retries",
+            str(int(cfg.get("low_level_retries") or 3)),
+            "--checkers",
+            str(int(cfg.get("checkers") or 4)),
+            "--transfers",
+            str(int(cfg.get("transfers") or 2)),
+            "--sftp-skip-links",
+        ] + exclude_args + extra
+
+        log(f"{verb}：{src} → {dst}")
+        log("执行: " + " ".join(cmd))
+        if dry_run:
+            log("dry-run：不真正调用 rclone")
+            return 0
+
+        code = run_rclone_process(cmd, log_file, log, progress_callback=progress_callback)
+        if code == 0:
+            if progress_callback:
+                try:
+                    progress_callback(
+                        {
+                            "percent": 100,
+                            "phase": "finalize",
+                            "text": "传输结束，正在对齐符号链接/可执行权限…",
+                        }
+                    )
+                except Exception:
+                    pass
+            log(f"rclone {verb}内容已传完，开始收尾（尚未全部结束）…")
+            # 复制/移动后尽量对齐链接与可执行位（按源端为准）
+            link_mode = "a-wins" if direction == "a-to-b" else "b-wins"
+            connect_timeout = float(cfg.get("connect_timeout_sec") or 10)
+            if cfg_flag_on(cfg, "preserve_links", True):
+                reconcile_symlinks(
+                    cfg,
+                    host_a,
+                    host_b,
+                    remote_root,
+                    connect_timeout,
+                    link_mode,
+                    log,
+                    mirror=direction,
+                )
+            if cfg_flag_on(cfg, "preserve_exec", True):
+                reconcile_executable_bits(
+                    cfg,
+                    host_a,
+                    host_b,
+                    remote_root,
+                    connect_timeout,
+                    log,
+                    mirror=direction,
+                )
+            log(f"{verb}全部完成 ✔（含收尾）")
+            if progress_callback:
+                try:
+                    progress_callback({"percent": 100, "phase": "done", "text": "全部完成"})
+                except Exception:
+                    pass
+        else:
+            diagnose_failure(
+                log_file,
+                code,
+                int(cfg.get("max_delete_pct") or 25),
+                PROJECT_ROOT,
+                log,
+                path=subpath or None,
+                mirror=direction,  # a-to-b / b-to-a，便于生成 Force 命令
+            )
+        return code
+    except Exception as exc:
+        log(f"脚本异常: {exc}", "ERROR")
+        return 1
+    finally:
+        lock.release()
+
+
 def run_sync(
     force: bool = False,
     resync: bool = False,
@@ -827,13 +1813,15 @@ def run_sync(
     conflict: Optional[str] = None,
     mirror: Optional[str] = None,
     no_exclude: bool = False,
+    log_callback=None,
+    progress_callback=None,
 ) -> int:
     cfg = load_config()
     os_name = detect_os()
     paths = cfg.get("paths") or {}
     log_dir = PROJECT_ROOT / (paths.get("log_dir") or "logs")
     log_file = log_dir / f"bisync-{datetime.now():%Y%m%d}.log"
-    log = make_logger(log_file)
+    log = make_logger(log_file, callback=log_callback)
 
     try:
         mirror_mode = normalize_mirror(mirror)
@@ -942,8 +1930,16 @@ def run_sync(
             str(int(cfg.get("checkers") or 4)),
             "--transfers",
             str(int(cfg.get("transfers") or 2)),
-            "--links",
+            # 不要用 --links（会变成 .rclonelink 文本，不是 Linux 真链接）
+            # 不要用 --copy-links（会把目标内容展开拷贝，更糟）
+            "--sftp-skip-links",
         ]
+        log(
+            "已开启保留符号链接策略：rclone 跳过跟随链接；"
+            "同步后再用 SSH 对齐真实 symlink 与可执行权限。"
+            "若刚升级且以前跟丢过链接，建议对本范围执行一次 -Resync。",
+            "WARN",
+        )
 
         force_args: List[str] = []
         if mirror_mode:
@@ -1015,27 +2011,76 @@ def run_sync(
             log("dry-run：不真正调用 rclone")
             return 0
 
-        proc = subprocess.run(cmd)
-        code = int(proc.returncode)
+        code = run_rclone_process(cmd, log_file, log, progress_callback=progress_callback)
         if code == 0:
-            log("同步完成 ✔")
+            if progress_callback:
+                try:
+                    progress_callback(
+                        {
+                            "percent": 100,
+                            "phase": "finalize",
+                            "text": "rclone 已结束，正在对齐符号链接/可执行权限（收尾）…",
+                        }
+                    )
+                except Exception:
+                    pass
+            log("rclone 内容同步已结束，开始收尾（对齐链接/权限；此时尚未全部完成）…")
             if mirror_mode:
-                log("单向覆盖完成。若之后还要对该路径做日常双向同步，请加 --resync 重建基准。", "WARN")
-            # SFTP 拷贝会丢掉 +x；成功后用 SSH 把两边可执行位对齐
-            preserve_exec = cfg.get("preserve_exec", True)
-            if preserve_exec is False or str(preserve_exec).strip().lower() in (
-                "0",
-                "false",
-                "no",
-                "off",
-            ):
-                log("已关闭 preserve_exec，跳过可执行权限对齐")
-            else:
-                reconcile_executable_bits(
-                    cfg, host_a, host_b, remote_root, connect_timeout, log
+                log(
+                    "单向覆盖的内容传输已完成。收尾结束后若还要日常双向同步，请加 --resync 重建基准。",
+                    "WARN",
                 )
+            # rclone SFTP 既不能可靠保留真 symlink，也不能写 mode；
+            # 内容同步成功后用 SSH 把链接和 +x 对齐。
+            if cfg_flag_on(cfg, "preserve_links", True):
+                link_mode = conflict_mode
+                if mirror_mode == "a-to-b":
+                    link_mode = "a-wins"
+                elif mirror_mode == "b-to-a":
+                    link_mode = "b-wins"
+                reconcile_symlinks(
+                    cfg,
+                    host_a,
+                    host_b,
+                    remote_root,
+                    connect_timeout,
+                    link_mode,
+                    log,
+                    mirror=mirror_mode,
+                )
+            else:
+                log("已关闭 preserve_links，跳过符号链接对齐")
+
+            if cfg_flag_on(cfg, "preserve_exec", True):
+                reconcile_executable_bits(
+                    cfg,
+                    host_a,
+                    host_b,
+                    remote_root,
+                    connect_timeout,
+                    log,
+                    mirror=mirror_mode,
+                )
+            else:
+                log("已关闭 preserve_exec，跳过可执行权限对齐")
+            log("同步全部完成 ✔（含收尾，进程将退出）")
+            if progress_callback:
+                try:
+                    progress_callback(
+                        {"percent": 100, "phase": "done", "text": "全部完成"}
+                    )
+                except Exception:
+                    pass
         else:
-            diagnose_failure(log_file, code, max_delete, PROJECT_ROOT, log)
+            diagnose_failure(
+                log_file,
+                code,
+                max_delete,
+                PROJECT_ROOT,
+                log,
+                path=subpath or None,
+                mirror=mirror_mode or None,
+            )
         return code
     except Exception as exc:
         log(f"脚本异常: {exc}", "ERROR")
@@ -1255,6 +2300,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="忽略 .syncignore，本次不做排除过滤（常与 --mirror 联用做完整镜像）",
     )
+    parser.add_argument(
+        "--transfer",
+        default="",
+        help="单向复制/移动：copy-a-to-b / copy-b-to-a / move-a-to-b / move-b-to-a（不删目标多余文件）",
+    )
+    parser.add_argument("--gui", action="store_true", help="打开图形界面（双目录浏览与操作）")
     parser.add_argument("--show-config", action="store_true", help="打印解析后的配置并退出")
     parser.add_argument("--deploy", action="store_true", help="一键部署（检查/写配置/首次同步/装 cron）")
     parser.add_argument("--skip-cron", action="store_true", help="配合 --deploy：不写 crontab")
@@ -1264,6 +2315,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="只根据 config.json 写入 rclone.conf（用当前可达 IP）后退出",
     )
     args = parser.parse_args(argv)
+
+    if args.gui:
+        from gui import main as gui_main
+
+        return int(gui_main() or 0)
 
     if args.deploy:
         return run_deploy(skip_cron=args.skip_cron)
@@ -1296,19 +2352,30 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     path_list = parse_path_list(args.path)
     final_code = 0
+    transfer_mode = (args.transfer or "").strip()
     for idx, one_path in enumerate(path_list):
         if len(path_list) > 1 and one_path:
             # 多目录时在各自 run_sync 日志里也会写范围；这里给终端一个总览提示
             print(f"[INFO] ({idx + 1}/{len(path_list)}) 同步子目录: {one_path}")
-        code = run_sync(
-            force=args.force,
-            resync=args.resync,
-            dry_run=args.dry_run,
-            path=one_path,
-            conflict=args.conflict,
-            mirror=args.mirror or None,
-            no_exclude=args.no_exclude,
-        )
+        if transfer_mode:
+            if args.mirror:
+                print("[WARN] 已指定 --transfer，忽略 --mirror")
+            code = run_transfer(
+                transfer=transfer_mode,
+                dry_run=args.dry_run,
+                path=one_path,
+                no_exclude=args.no_exclude,
+            )
+        else:
+            code = run_sync(
+                force=args.force,
+                resync=args.resync,
+                dry_run=args.dry_run,
+                path=one_path,
+                conflict=args.conflict,
+                mirror=args.mirror or None,
+                no_exclude=args.no_exclude,
+            )
         if code:
             final_code = code
     return final_code

@@ -20,19 +20,23 @@ sync2linuxs/
 ├── plugin_export_helper/  # Chrome 扩展：把已安装/商店扩展导出到本机
 └── scripts/
     ├── sync.py            # 跨平台核心（所有入口最终都调它）
+    ├── gui.py             # 图形界面：双栏目录 + 同步/复制/移动 + 服务器配置
     ├── windows/           # Windows 专用
     │   ├── sync.ps1
+    │   ├── gui.ps1
     │   ├── deploy.ps1
     │   ├── sync-force.ps1
     │   └── test-resync.ps1
     ├── macos/             # macOS 专用
     │   ├── deploy.sh
     │   ├── sync.sh
+    │   ├── gui.sh
     │   ├── sync-force.sh
     │   └── test-resync.sh
     └── linux/             # Linux 专用
         ├── deploy.sh
         ├── sync.sh
+        ├── gui.sh
         ├── sync-force.sh
         └── test-resync.sh
 ```
@@ -87,6 +91,36 @@ chmod +x scripts/linux/*.sh
 python scripts/sync.py
 ```
 
+### 图形界面（推荐更灵活操作）
+
+双栏列出服务器 A / B 的 `sync` 目录，可选双向同步、单向镜像、复制、移动，并在界面里改服务器地址：
+
+```powershell
+# Windows
+.\scripts\windows\gui.ps1
+```
+
+```bash
+# macOS / Linux
+./scripts/macos/gui.sh
+./scripts/linux/gui.sh
+
+# 或任意系统
+python scripts/gui.py
+python scripts/sync.py --gui
+```
+
+界面内：**文件 → 服务器配置** 可改 hosts / 用户 / 端口 / 密钥或密码 / sync_dir / 冲突策略；点「连接/刷新」后双击目录进入，再选操作范围（当前目录 / 选中项 / 整仓）执行。  
+选中路径跟操作方向走：`A→B` 用左侧 A 的选中，`B→A` 用右侧 B 的选中；双向跟最近点过的一侧。
+
+开源 UI 主题（[ttkbootstrap](https://github.com/israel-dryer/ttkbootstrap)，可选）：
+
+```bash
+pip install -r scripts/requirements-gui.txt
+```
+
+安装后重启 GUI，在 **视图 → 主题** 切换 Nord / Catppuccin / Solarized / Tokyo Night 等；偏好保存在 `gui_prefs.json`。
+
 ---
 
 ## 配置（config.json）
@@ -96,9 +130,10 @@ python scripts/sync.py
 | `hosts` | 多 IP，按顺序探测，谁通连谁 |
 | `sync_dir` | 远端目录名，默认 `sync` → `~/sync` |
 | `conflict_mode` | 默认冲突策略：`keep-both` / `newer` / `a-wins` / `b-wins`（含 `--resync` 时的 `--resync-mode`，否则裸 resync 会固定偏 A） |
-| `preserve_exec` | 默认可不写（当作 `true`）：同步成功后对齐脚本可执行权限（`+x`）。rclone SFTP 本身不保权限，关了会丢 |
+| `preserve_links` | 默认 `true`：rclone **跳过跟随**符号链接，同步后再用 SSH 把两边真实 symlink 对齐（稳定版 SFTP 不能直接保留真链接） |
+| `preserve_exec` | 默认 `true`：同步后再对齐可执行权限（`+x`）。rclone SFTP 写不了 mode |
 | `key_file` | SSH 私钥；没有就 `""` |
-| `password` | 无密钥时的 SSH 密码（若用密码且要对齐 `+x`，需本机 `pip install paramiko`） |
+| `password` | 无密钥时的 SSH 密码（若用密码且要对齐链接/`+x`，需本机 `pip install paramiko`） |
 | `schedule.times` | 定时同步时间（Windows 计划任务 / Mac·Linux cron） |
 
 完整示例见 [config.example.json](config.example.json)。
@@ -157,6 +192,7 @@ python scripts/sync.py --path ops,x509 --conflict a-wins
 
 | 目的 | Windows | macOS | Linux |
 |------|---------|-------|-------|
+| 图形界面 | `.\scripts\windows\gui.ps1` | `./scripts/macos/gui.sh` | `./scripts/linux/gui.sh` |
 | 同步 | `.\scripts\windows\sync.ps1` | `./scripts/macos/sync.sh` | `./scripts/linux/sync.sh` |
 | 指定目录（双向） | `.\scripts\windows\sync.ps1 -Path ops,x509 -Conflict a-wins` | `./scripts/macos/sync.sh --path ops,x509 --conflict a-wins` | `./scripts/linux/sync.sh --path ops,x509 --conflict a-wins` |
 | 强制单向覆盖 | `.\scripts\windows\sync.ps1 -Path 子目录 -Mirror a-to-b` | `./scripts/macos/sync.sh --path 子目录 --mirror a-to-b` | `./scripts/linux/sync.sh --path 子目录 --mirror a-to-b` |
@@ -196,8 +232,8 @@ python scripts/sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
 
 ---
 
-**版本：** 2.9  
-**最后更新：** 2026-12-10
+**版本：** 2.10  
+**最后更新：** 2026-12-11
 
 ### 近期说明
 
@@ -205,5 +241,6 @@ python scripts/sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
 - `rootfs` **仍同步**；排除坏链接/运行时目录（见 `.syncignore`）
 - Windows / macOS / Linux **同一套参数**：`--path`、`--conflict`、`--mirror`、`--no-exclude`、`--force`、`--resync`
 - 改完 `.syncignore` 或上次失败后，对该范围重建：`./scripts/<系统>/... --path git_code --resync`
-- **可执行权限**：同步成功后会自动对齐 `+x`（一边有则两边都有；并对 `*.sh` 等脚本兜底）。不需要可设 `"preserve_exec": false`
-- 权限对齐经 SSH stdin 传路径（避免 Windows 命令行过长），输出按 UTF-8 解码（避免 GBK 报错）
+- **符号链接 / 可执行权限**：rclone SFTP 不能可靠保留真 symlink 与 mode。现默认 `skip_links` + 同步后 SSH 对齐（`preserve_links` / `preserve_exec`）。双向会合并两边再写回；**单向镜像只按源端对齐、只写目标端**（避免把 B 上多出来的链接写回 A）。刚升级建议对本范围 `-Resync` 一次
+- 权限/链接对齐经 SSH **二进制** stdin 传路径（避免 Windows 把 `\n` 变成 `\r\n` 导致链接目标带 `\r`、git 误报修改）；可执行位只给「本来就是 +x」的文件，不再对全部 `*.sh` 兜底加权限
+- 若同步后 A 上 git 一片「修改」但 B 干净：多半是旧版收尾弄脏了链接/`+x`。在对应仓库执行 `git reset --hard`（会丢该仓库未提交改动）即可按 `.git` 恢复

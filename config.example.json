@@ -1,5 +1,6 @@
 {
   "conflict_mode": "b-wins",
+  "preserve_links": true,
   "preserve_exec": true,
   "sync_dir": "sync",
   "max_delete_pct": 25,

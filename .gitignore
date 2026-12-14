@@ -1,5 +1,6 @@
 # 本机配置（含密钥/密码；从 example 复制）
 config.json
+gui_prefs.json
 dev_hub/config.json
 dev_hub/config/local.json
 

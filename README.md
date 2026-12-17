@@ -111,7 +111,12 @@ python scripts/sync.py --gui
 ```
 
 界面内：**文件 → 服务器配置** 可改 hosts / 用户 / 端口 / 密钥或密码 / sync_dir / 冲突策略；点「连接/刷新」后双击目录进入，再选操作范围（当前目录 / 选中项 / 整仓）执行。  
-选中路径跟操作方向走：`A→B` 用左侧 A 的选中，`B→A` 用右侧 B 的选中；双向跟最近点过的一侧。
+两侧列表**只允许选中一侧**：点左侧会清掉右侧高亮，点右侧会清掉左侧。操作路径就是这一侧当前选中的文件夹。执行前请看确认框里的 path。
+
+注意有两个不同的 `utils`：
+- `sync/utils` → 顶层独立仓库（路径 `utils`）
+- `sync/jgzd_git/utils` → `jgzd_git` 里的另一个仓库（路径 `jgzd_git/utils`）
+点哪个同步哪个；看 `git status` 也要进对应目录。
 
 开源 UI 主题（[ttkbootstrap](https://github.com/israel-dryer/ttkbootstrap)，可选）：
 
@@ -181,7 +186,7 @@ python scripts/sync.py --path ops,x509 --conflict a-wins
 区别（很重要）：
 
 - `-Conflict a-wins`：两边都改过的文件才听 A；不是整文件夹强推  
-- `-Mirror a-to-b`：指定范围内，**全部以 A 为准**，B 会变成和 A 一样（默认仍受 `.syncignore` 限制）  
+- `-Mirror a-to-b`：指定范围内，**代码/动态库等以 A 为准**。`.syncignore` 里的编译产物**内容不同步**，但 **A 没有的目录会从 B 删掉**（避免 B 多出 `fun_test`、多余 `build` 这类空壳）。两边都有的 `build/` 内部文件仍各自保留。  
 - `-Mirror` + `-NoFilter`：连过滤也不要，真正完整镜像  
 
 单向覆盖后，若还要继续日常双向同步，对该路径再跑一次带 `-Resync` 的同步以重建基准。
@@ -232,8 +237,8 @@ python scripts/sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
 
 ---
 
-**版本：** 2.10  
-**最后更新：** 2026-12-11
+**版本：** 2.11  
+**最后更新：** 2026-12-17
 
 ### 近期说明
 
@@ -243,4 +248,8 @@ python scripts/sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
 - 改完 `.syncignore` 或上次失败后，对该范围重建：`./scripts/<系统>/... --path git_code --resync`
 - **符号链接 / 可执行权限**：rclone SFTP 不能可靠保留真 symlink 与 mode。现默认 `skip_links` + 同步后 SSH 对齐（`preserve_links` / `preserve_exec`）。双向会合并两边再写回；**单向镜像只按源端对齐、只写目标端**（避免把 B 上多出来的链接写回 A）。刚升级建议对本范围 `-Resync` 一次
 - 权限/链接对齐经 SSH **二进制** stdin 传路径（避免 Windows 把 `\n` 变成 `\r\n` 导致链接目标带 `\r`、git 误报修改）；可执行位只给「本来就是 +x」的文件，不再对全部 `*.sh` 兜底加权限
-- 若同步后 A 上 git 一片「修改」但 B 干净：多半是旧版收尾弄脏了链接/`+x`。在对应仓库执行 `git reset --hard`（会丢该仓库未提交改动）即可按 `.git` 恢复
+- 若同步后 A 上 git 一片「修改」但 B 干净：多半是旧版收尾弄脏了链接/`+x`，或双向把旧的 `.git/index`（对照表）留下来。先用 `git diff` 看是不是真改了内容：只有权限/对照表问题时，可用 `git reset`（不丢文件）或 `git reset --hard`（会丢未提交改动）清干净
+- **`sync/utils` 与 `jgzd_git/utils` 是两个仓库**。前者若在提交后又改过源码（未 `git commit`），两边同步后 `git status` 仍会显示「修改」——这是未入库改动，不是同步失败
+- **同步后一边干净、另一边大量 `deleted`**：常见是排除规则没把文件拷过去（如 `.clangd`、`*.out`、`*.bin`，以及规则里的 `dist/` 会挡住 `third_party/dist/*.zip`）。提交对象其实已经同步到了，在缺文件那台执行 `git checkout HEAD -- .`（或只检出缺失路径）即可从本机 `.git` 恢复工作区；以后若要以 A 磁盘为准且包含这些文件，需对该次同步关掉排除或调整 `.syncignore`
+- **镜像覆盖后目录树对齐**：排除规则不传 `build/`、`*.a` 等内容，但会删掉目标端多出来的目录（源端已没有的 `tests/fun_test`、对方没有的 `build/`）。两边都有的 `build/` 内部产物仍不同步
+- **收尾对齐链接**：SSH 带心跳与超时（避免卡在「对齐符号链接」）；扫描时跳过 `build/`、`install/` 等排除目录

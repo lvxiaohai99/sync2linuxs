@@ -466,7 +466,8 @@ class Pane(ttk.LabelFrame):
             self.status_var.set(f"已选中: {pin}")
         if self.on_select:
             try:
-                self.on_select(self.side, bool(names) or bool(self.pinned_rel_path))
+                # 只认当前高亮；旧钉住不算“这一侧仍被选中”
+                self.on_select(self.side, bool(names))
             except Exception:
                 pass
 
@@ -520,16 +521,31 @@ class Pane(ttk.LabelFrame):
         # 刷新后若钉住的项仍在本层列表，重新高亮（失焦清空后仍能看见选中）
         restore = ""
         pin = self.pinned_rel_path
-        if pin:
+        # 只恢复「最近一次真正点中」的那一项，避免旧钉住的 mt 被刷新后又选回来
+        app = self.master
+        last_pick = ""
+        last_side = ""
+        while app is not None and not hasattr(app, "_last_picked_path"):
+            app = getattr(app, "master", None)
+        if app is not None:
+            last_pick = (getattr(app, "_last_picked_path", "") or "").strip("/")
+            last_side = getattr(app, "_last_select_side", "") or ""
+        # 两侧只允许一侧高亮：只在最近点击的那一侧恢复
+        if pin and last_side == self.side and (not last_pick or pin == last_pick):
             parent = "/".join(pin.split("/")[:-1])
             leaf = pin.split("/")[-1]
             if parent == self.rel_path and leaf in self._iid_by_name:
                 restore = leaf
                 try:
+                    if app is not None:
+                        app._restoring_selection = True
                     self.tree.selection_set(self._iid_by_name[leaf])
                     self.tree.focus(self._iid_by_name[leaf])
                 except tk.TclError:
                     pass
+                finally:
+                    if app is not None:
+                        app._restoring_selection = False
         n_dir = sum(1 for e in entries if e.get("is_dir"))
         extra = f"（{n_dir} 个目录算大小中…）" if n_dir else ""
         if restore or pin:
@@ -623,7 +639,10 @@ class SyncGUI(_RootBase):
         self.host_b: Optional[str] = None
         self.rclone: Optional[Path] = None
         self._busy = False
-        self._last_select_side = "A"  # 双向时优先跟最近点选的一侧
+        self._last_select_side = "A"  # 最近点过的一侧
+        self._last_picked_path = ""  # 最近一次点中的相对路径（失焦后仍以此为准）
+        self._restoring_selection = False  # 刷新列表时程序化重选，不要改 last_picked
+        self._clearing_other = False  # 清另一侧高亮时，忽略它发出的选中事件
         self._log_q: queue.Queue = queue.Queue()
         self._progress_q: queue.Queue = queue.Queue()
         self._size_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="dir-size")
@@ -1130,18 +1149,46 @@ class SyncGUI(_RootBase):
         for e in dirs:
             self._size_pool.submit(one, str(e["name"]))
 
+    def _clear_other_pane_pick(self, keep_side: str) -> None:
+        """两侧只保留一侧选中：清掉另一侧高亮和钉住。"""
+        other = self.pane_b if keep_side == "A" else self.pane_a
+        other.pinned_rel_path = ""
+        self._clearing_other = True
+        try:
+            sel = other.tree.selection()
+            if sel:
+                other.tree.selection_remove(*sel)
+        except tk.TclError:
+            pass
+        finally:
+            self._clearing_other = False
+
     def _on_pane_select(self, side: str, has_selection: bool = False) -> None:
-        """点选列表项后自动切到「选中项」，避免以为点了文件夹就会只同步它。"""
+        """两侧互斥：点哪一侧，就只认哪一侧的选中。"""
+        if getattr(self, "_restoring_selection", False) or getattr(self, "_clearing_other", False):
+            self._update_path_hint()
+            return
+        if not has_selection:
+            self._update_path_hint()
+            return
         if side in ("A", "B"):
             self._last_select_side = side
+        pane = self.pane_a if side == "A" else self.pane_b if side == "B" else None
+        if pane is not None:
+            names = pane.selected_names()
+            if names and names[0] != "..":
+                pane._remember_pin_from_selection()
+                if pane.pinned_rel_path:
+                    self._last_picked_path = pane.pinned_rel_path
+                    self._clear_other_pane_pick(side)
         if has_selection and self.scope_var.get() != "selection":
             self.scope_var.set("selection")
         self._update_path_hint()
 
     def _preferred_panes(self) -> List[Tuple["Pane", str]]:
         """
-        按操作方向决定优先读哪一侧选中项：
-        A→B 用 A；B→A 用 B；双向用最近点过的一侧。
+        浏览「当前路径栏」时按操作方向优先源端。
+        选中项另用 _last_picked_path（最近点谁都以该相对路径为准）。
         """
         op = (self.op_var.get() or "").strip().lower()
         if "b-to-a" in op:
@@ -1153,36 +1200,35 @@ class SyncGUI(_RootBase):
             return [(self.pane_b, "B"), (self.pane_a, "A")]
         return [(self.pane_a, "A"), (self.pane_b, "B")]
 
-    def _pane_selection_path(self, pane: "Pane", label: str) -> Optional[Tuple[str, str]]:
-        """从单侧取选中/钉住路径；没有则返回 None。"""
+    def _pane_live_selection_path(self, pane: "Pane", label: str) -> Optional[Tuple[str, str]]:
+        """仅取当前高亮选中（不含旧钉住），避免旧 pin 盖住新点击。"""
         names = pane.selected_names()
         if names and names[0] != "..":
             pane._remember_pin_from_selection()
             p = pane.pinned_rel_path or pane.scope_path(True)
+            if p:
+                self._last_picked_path = p
             return p, f"服务器{label} 选中: {p}"
-        if pane.pinned_rel_path:
-            return (
-                pane.pinned_rel_path,
-                f"服务器{label} 选中(已记住，防失焦丢失): {pane.pinned_rel_path}",
-            )
         return None
 
     def _active_scope_path(self) -> Tuple[str, str]:
-        """返回 (操作路径, 说明)。选中项优先跟操作源端（B→A 时跟 B）。"""
+        """返回 (操作路径, 说明)。选中项以最近点击的文件夹为准。"""
         scope = self.scope_var.get()
         if scope == "root":
             return "", "整仓(根) — 会同步全部"
         panes = self._preferred_panes()
         src_label = panes[0][1]
         if scope == "selection":
-            for pane, label in panes:
-                hit = self._pane_selection_path(pane, label)
-                if hit:
-                    path, desc = hit
-                    if label != src_label:
-                        desc = f"{desc}（当前操作源端是 {src_label}，建议改点 {src_label}）"
-                    return path, desc
-            return "", f"选中项：请在服务器{src_label}列表里点要同步的文件夹"
+            # 最近一次真正单击的路径优先，绝不回落到另一侧旧钉住（如 mt）
+            picked = (self._last_picked_path or "").strip("/")
+            last = getattr(self, "_last_select_side", "A")
+            pane = self.pane_b if last == "B" else self.pane_a
+            hit = self._pane_live_selection_path(pane, last if last in ("A", "B") else "A")
+            if hit:
+                return hit
+            if picked:
+                return picked, f"服务器{last} 最近选中: {picked}"
+            return "", "选中项：请在列表里单击要同步的文件夹（如 utils）"
         # 当前路径栏：按操作方向跟源端
         pane, label = panes[0]
         other = panes[1][0]
@@ -1209,10 +1255,13 @@ class SyncGUI(_RootBase):
             return
 
         op = self.op_var.get()
-        # 先钉住路径再弹确认框：点按钮/对话框会让 Treeview 失焦清空高亮
-        for pane in (self.pane_a, self.pane_b):
-            if pane.selected_names():
-                pane._remember_pin_from_selection()
+        # 失焦前：只认最近点击那一侧的当前高亮，不用另一侧残留选中覆盖
+        last = getattr(self, "_last_select_side", "A")
+        pane = self.pane_b if last == "B" else self.pane_a
+        if pane.selected_names():
+            pane._remember_pin_from_selection()
+            if pane.pinned_rel_path:
+                self._last_picked_path = pane.pinned_rel_path
         path, desc = self._active_scope_path()
         scope = self.scope_var.get()
         conflict = self.conflict_var.get()
@@ -1222,15 +1271,11 @@ class SyncGUI(_RootBase):
         no_excl = bool(self.no_excl_var.get())
 
         if scope == "selection" and not path:
-            src = "B" if "b-to-a" in (op or "").lower() else (
-                "A" if "a-to-b" in (op or "").lower() else "A 或 B"
-            )
             messagebox.showwarning(
                 "还没选中文件夹",
                 "范围是「选中项」，但没有可用的选中路径。\n"
-                f"请先在服务器{src}列表里单击文件夹（如 git_code），\n"
-                "确认下方提示 path=文件夹名 后再执行。\n"
-                "（镜像/复制/移动 B→A 时以 B 的选中为准；A→B 以 A 为准。）",
+                "请先在左侧或右侧列表里单击文件夹（如 dms_probe），\n"
+                "确认下方提示 path=dms_probe 后再执行。",
                 parent=self,
             )
             return
@@ -1251,7 +1296,11 @@ class SyncGUI(_RootBase):
         op_label = dict(OPS).get(op, op)
         warn = ""
         if op.startswith("mirror"):
-            warn = "\n\n警告：镜像会删除目标端多余文件。"
+            warn = (
+                "\n\n警告：镜像会删除目标端多余文件。"
+                "源端没有的目录也会删掉（含排除规则留下的空壳，如 fun_test、对方没有的 build）。"
+                "两边都有的 build/ 内部产物仍各自保留、不同步。"
+            )
         elif op.startswith("move"):
             warn = "\n\n警告：移动会在成功后删除源端文件。"
         if scope == "root":

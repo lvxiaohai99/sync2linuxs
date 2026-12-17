@@ -66,7 +66,8 @@ temp*.log           # 支持通配符
   - `etc/mtab`、`resolv.conf`、内核 `include-prefixes` / `selftests`
 - `.cursor/`、`.qoder/` - 本机 AI 工作区状态
 
-**原则：** 日常 bisync 同步源码/文档/配置；SDK、工具链、编译产物、rootfs 系统坏链区用排除或单独拷贝。
+**原则：** 日常 bisync 同步源码/文档/配置；SDK、工具链、编译产物、rootfs 系统坏链区用排除或单独拷贝。  
+**镜像覆盖：** 排除项的文件内容仍不传输，但目标端多出来的目录会删掉，保证两边看到的目录名一致。两边都有的 `build/` 内部产物互不影响。
 
 ## 使用方法
 

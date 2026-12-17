@@ -768,10 +768,12 @@ def ssh_exec(
     connect_timeout: float,
     log,
     stdin_data: Optional[str] = None,
+    command_timeout: Optional[float] = None,
 ) -> Tuple[int, str, str]:
     """
     在远端执行一条命令。优先密钥 + 系统 ssh；密码登录则尝试 paramiko。
     stdin_data 非空时写入远端标准输入（大批量路径请走 stdin，避免 Windows 命令行过长）。
+    command_timeout：整条命令最长秒数（含收发）；超时抛 TimeoutError，避免收尾永久卡住。
     返回 (exit_code, stdout, stderr)。
     """
     user = (server.get("user") or "").strip()
@@ -780,6 +782,8 @@ def ssh_exec(
     password = (server.get("password") or "").strip()
     label = server.get("label") or server.get("remote") or "?"
     key_path = expand_path(key) if key else None
+    # 读操作默认 3 分钟；不设则沿用旧行为（仅连接超时）
+    run_timeout = float(command_timeout) if command_timeout and command_timeout > 0 else None
     # 1) 有可用私钥 → OpenSSH（跨平台、无额外依赖）
     if key_path and key_path.exists():
         ssh_bin = _find_ssh_exe()
@@ -797,30 +801,42 @@ def ssh_exec(
             "StrictHostKeyChecking=accept-new",
             "-o",
             f"ConnectTimeout={max(1, int(connect_timeout))}",
+            # 防止 TCP 假死时收尾永远卡在「对齐符号链接」
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
             f"{user}@{host}",
             remote_cmd,
         ]
         # 有 stdin 时必须用二进制写入：Windows 在 text 模式下会把 \n 变成 \r\n，
         # 导致远端 ln -s 目标带 \r，git 会显示大量「符号链接被修改」。
-        if stdin_data is not None:
+        try:
+            if stdin_data is not None:
+                proc = subprocess.run(
+                    cmd,
+                    input=stdin_data.encode("utf-8"),
+                    capture_output=True,
+                    check=False,
+                    timeout=run_timeout,
+                )
+                out = (proc.stdout or b"").decode("utf-8", errors="replace")
+                err = (proc.stderr or b"").decode("utf-8", errors="replace")
+                return int(proc.returncode), out, err
             proc = subprocess.run(
                 cmd,
-                input=stdin_data.encode("utf-8"),
                 capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=False,
+                timeout=run_timeout,
             )
-            out = (proc.stdout or b"").decode("utf-8", errors="replace")
-            err = (proc.stderr or b"").decode("utf-8", errors="replace")
-            return int(proc.returncode), out, err
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+            return int(proc.returncode), proc.stdout or "", proc.stderr or ""
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(
+                f"服务器{label} SSH 命令超时（>{int(run_timeout or 0)}s）: {host}"
+            ) from exc
 
     # 2) 密码 → paramiko（与 dev_hub 同思路；未安装则明确提示）
     if password:
@@ -844,7 +860,8 @@ def ssh_exec(
                 allow_agent=False,
                 look_for_keys=False,
             )
-            stdin, stdout, stderr = client.exec_command(remote_cmd, timeout=600)
+            chan_timeout = int(run_timeout or 600)
+            stdin, stdout, stderr = client.exec_command(remote_cmd, timeout=chan_timeout)
             if stdin_data is not None:
                 stdin.write(stdin_data)
                 stdin.channel.shutdown_write()
@@ -860,6 +877,36 @@ def ssh_exec(
     )
 
 
+# 收尾 find 跳过这些目录：与 .syncignore 一致，且常含大量无关 symlink，扫它们易卡住/拖慢
+_FIND_PRUNE_DIRS = (
+    ".git",  # 对象库极大；链接对齐不需要扫整个 .git
+    "_thirdparty_measure",
+    "build",
+    "Build",
+    "BUILD",
+    "install",
+    "Install",
+    "INSTALL",
+    ".cache",
+    "cmake-build-x64",
+    "cmake-build-x64-debug",
+    "cmake-build-x64-release",
+    "cmake-build-rk3576-debug",
+    "cmake-build-rk3576-release",
+    "node_modules",
+    "iot_vst",
+    "rk3576-cross-toolchain",
+    "toolchains",
+)
+
+
+def _find_prune_clause() -> str:
+    """生成 find 剪枝：遇到这些目录名则整棵跳过（不往下扫）。"""
+    # 用 -name 匹配任意层级同名目录，比一长串 -path 更稳
+    names = " -o ".join(f"-name '{n}'" for n in _FIND_PRUNE_DIRS)
+    return f"\\( {names} \\) -prune"
+
+
 def _remote_bash(script: str) -> str:
     """包成 bash -lc，避免远端默认 shell 差异。命令须保持较短。"""
     return f"bash -lc {shlex.quote(script)}"
@@ -872,16 +919,22 @@ def list_remote_executables(
     connect_timeout: float,
     log,
 ) -> Set[str]:
-    """列出远端 remote_root 下「用户可执行」的相对路径（不含 .git/objects）。"""
+    """列出远端 remote_root 下「用户可执行」的相对路径（跳过 build/install 等排除目录）。"""
     root = remote_root.strip("/")
+    prune = _find_prune_clause()
     # 命令很短；大量路径走 stdout，不再塞进 argv
     script = (
         f'cd "$HOME/{root}" 2>/dev/null || exit 0; '
-        f"find . -type f -perm -u=x ! -path '*/.git/objects/*' -print 2>/dev/null "
+        f"find . {prune} -o -type f -perm -u=x -print 2>/dev/null "
         f"| sed 's|^\\./||' | sed '/^$/d'"
     )
     code, out, err = ssh_exec(
-        server, host, _remote_bash(script), connect_timeout, log
+        server,
+        host,
+        _remote_bash(script),
+        connect_timeout,
+        log,
+        command_timeout=180,
     )
     if code != 0:
         raise RuntimeError(f"列出可执行文件失败 (exit {code}): {err.strip() or out.strip()}")
@@ -925,6 +978,7 @@ echo "$n"
         connect_timeout,
         log,
         stdin_data=payload + ("\n" if payload else ""),
+        command_timeout=300,
     )
     if code != 0:
         raise RuntimeError(f"chmod 失败 (exit {code}): {err.strip() or out.strip()}")
@@ -1020,15 +1074,21 @@ def list_remote_symlinks(
 ) -> Dict[str, Tuple[str, float]]:
     """
     列出远端符号链接：相对路径 → (目标, mtime秒)。
-    不含 .git/objects（对象库噪声大且无业务意义）。
+    跳过 build/install/_thirdparty_measure 等排除目录（rclone 本就不同步它们）。
     """
     root = remote_root.strip("/")
+    prune = _find_prune_clause()
     script = (
         f'cd "$HOME/{root}" 2>/dev/null || exit 0; '
-        f"find . -type l ! -path '*/.git/objects/*' -printf '%P\\t%l\\t%T@\\n' 2>/dev/null"
+        f"find . {prune} -o -type l -printf '%P\\t%l\\t%T@\\n' 2>/dev/null"
     )
     code, out, err = ssh_exec(
-        server, host, _remote_bash(script), connect_timeout, log
+        server,
+        host,
+        _remote_bash(script),
+        connect_timeout,
+        log,
+        command_timeout=180,
     )
     if code != 0:
         raise RuntimeError(f"列出符号链接失败 (exit {code}): {err.strip() or out.strip()}")
@@ -1143,6 +1203,7 @@ echo "$n"
         connect_timeout,
         log,
         stdin_data=payload + ("\n" if payload else ""),
+        command_timeout=300,
     )
     if code != 0:
         raise RuntimeError(f"重建符号链接失败 (exit {code}): {err.strip() or out.strip()}")
@@ -1177,17 +1238,21 @@ def reconcile_symlinks(
 
     try:
         if mirror_mode == "a-to-b":
+            log("读取 A 符号链接…")
             map_a = list_remote_symlinks(server_a, host_a, remote_root, connect_timeout, log)
             map_b = {}
             merged = {p: t for p, (t, _) in map_a.items()}
             log(f"镜像 A→B：只按 A 的 {len(merged)} 个符号链接对齐（不合并 B）")
         elif mirror_mode == "b-to-a":
+            log("读取 B 符号链接…")
             map_b = list_remote_symlinks(server_b, host_b, remote_root, connect_timeout, log)
             map_a = {}
             merged = {p: t for p, (t, _) in map_b.items()}
             log(f"镜像 B→A：只按 B 的 {len(merged)} 个符号链接对齐（不合并 A）")
         else:
+            log("读取 A 符号链接…")
             map_a = list_remote_symlinks(server_a, host_a, remote_root, connect_timeout, log)
+            log(f"A 符号链接 {len(map_a)} 个，继续读 B…")
             map_b = list_remote_symlinks(server_b, host_b, remote_root, connect_timeout, log)
             merged = merge_symlink_maps(map_a, map_b, conflict_mode)
             log(
@@ -1206,25 +1271,170 @@ def reconcile_symlinks(
         # 镜像只写目标端，避免把目标侧多出来的链接/目录结构写回源端
         # （此前 a-to-b 合并 B 后写回 A，会在 A 上冒出 dependencies/install/ 等）
         if mirror_mode == "a-to-b":
+            log(f"写入 B 符号链接（{len(merged)} 个）…")
             n_b = apply_remote_symlinks(
                 server_b, host_b, remote_root, merged, connect_timeout, log
             )
             log(f"符号链接已对齐 ✔（仅写 B，新建/更新 {n_b}；未改 A）")
         elif mirror_mode == "b-to-a":
+            log(f"写入 A 符号链接（{len(merged)} 个）…")
             n_a = apply_remote_symlinks(
                 server_a, host_a, remote_root, merged, connect_timeout, log
             )
             log(f"符号链接已对齐 ✔（仅写 A，新建/更新 {n_a}；未改 B）")
         else:
+            log(f"写入 A 符号链接（{len(merged)} 个）…")
             n_a = apply_remote_symlinks(
                 server_a, host_a, remote_root, merged, connect_timeout, log
             )
+            log(f"写入 B 符号链接（{len(merged)} 个）…")
             n_b = apply_remote_symlinks(
                 server_b, host_b, remote_root, merged, connect_timeout, log
             )
             log(f"符号链接已对齐 ✔（A 新建/更新 {n_a}，B 新建/更新 {n_b}）")
     except Exception as exc:
         log(f"写入符号链接失败（文件内容已同步，链接可能仍不一致）: {exc}", "WARN")
+
+
+def list_remote_rel_paths(
+    server: Dict[str, Any],
+    host: str,
+    remote_root: str,
+    connect_timeout: float,
+    log,
+) -> Set[str]:
+    """列出远端相对路径集合（不跟随符号链接）。含文件、目录、链接。"""
+    root = remote_root.strip("/")
+    script = (
+        f'cd "$HOME/{root}" 2>/dev/null || exit 0; '
+        f"find -P . -printf '%P\\n' 2>/dev/null"
+    )
+    code, out, err = ssh_exec(
+        server,
+        host,
+        _remote_bash(script),
+        connect_timeout,
+        log,
+        command_timeout=300,
+    )
+    if code != 0:
+        raise RuntimeError(f"列出远端路径失败 (exit {code}): {err.strip() or out.strip()}")
+    result: Set[str] = set()
+    for line in out.splitlines():
+        rel = line.strip("\r").replace("\\", "/")
+        if not rel or rel == ".":
+            continue
+        result.add(rel)
+    return result
+
+
+def prune_mirror_dest_extras(
+    cfg: Dict[str, Any],
+    host_a: str,
+    host_b: str,
+    remote_root: str,
+    connect_timeout: float,
+    mirror_mode: str,
+    log,
+) -> None:
+    """
+    镜像覆盖后：删掉目标端上「源端没有」的路径。
+
+    rclone 排除规则会留下 *.a / *.log / build 等，导致源端已删除的目录
+    在目标端仍以空壳存在（如 tests/fun_test）。这里按真实目录树对齐：
+    源端没有的目录整棵删除；两边都有的目录（如各自的 build/）内部文件不互相同步、也不互删。
+    """
+    mode = (mirror_mode or "").strip().lower()
+    if mode not in ("a-to-b", "b-to-a"):
+        return
+    servers = cfg["servers"]
+    if mode == "a-to-b":
+        src_server, src_host = servers["A"], host_a
+        dst_server, dst_host = servers["B"], host_b
+        src_label, dst_label = "A", "B"
+    else:
+        src_server, src_host = servers["B"], host_b
+        dst_server, dst_host = servers["A"], host_a
+        src_label, dst_label = "B", "A"
+
+    log(f"镜像对齐目录树：删除 {dst_label} 上 {src_label} 没有的路径…")
+    try:
+        src_paths = list_remote_rel_paths(
+            src_server, src_host, remote_root, connect_timeout, log
+        )
+    except Exception as exc:
+        log(f"读取源端目录树失败，无法删除目标端多余目录: {exc}", "WARN")
+        return
+
+    payload = "\n".join(sorted(src_paths))
+    root = remote_root.strip("/")
+    remote_cmd = _remote_bash(
+        f"""
+set +e
+cd "$HOME/{root}" || exit 1
+declare -A KEEP
+while IFS= read -r p; do
+  p=${{p%$'\\r'}}
+  [ -n "$p" ] || continue
+  KEEP["$p"]=1
+done
+n=0
+samples=""
+while IFS= read -r p; do
+  p=${{p%$'\\r'}}
+  [ -n "$p" ] || continue
+  if [ -n "${{KEEP[$p]+x}}" ]; then
+    continue
+  fi
+  parent=$(dirname -- "$p")
+  if [ "$parent" != "." ] && [ -z "${{KEEP[$parent]+x}}" ]; then
+    continue
+  fi
+  rm -rf -- "$p" 2>/dev/null
+  n=$((n+1))
+  if [ ${{#samples}} -lt 400 ]; then
+    samples="${{samples}}${{p}}"$'\n'
+  fi
+done < <(find -P . -mindepth 1 -printf '%P\\n' 2>/dev/null)
+echo "COUNT $n"
+printf '%s' "$samples"
+""".strip()
+    )
+    try:
+        code, out, err = ssh_exec(
+            dst_server,
+            dst_host,
+            remote_cmd,
+            connect_timeout,
+            log,
+            stdin_data=payload + ("\n" if payload else ""),
+            command_timeout=600,
+        )
+    except Exception as exc:
+        log(f"删除目标端多余路径失败: {exc}", "WARN")
+        return
+    if code != 0:
+        log(
+            f"删除目标端多余路径失败 (exit {code}): {err.strip() or out.strip()}",
+            "WARN",
+        )
+        return
+    lines = [ln.rstrip("\r") for ln in out.splitlines()]
+    count = 0
+    samples: List[str] = []
+    for i, ln in enumerate(lines):
+        if ln.startswith("COUNT "):
+            try:
+                count = int(ln.split(" ", 1)[1])
+            except ValueError:
+                count = 0
+            samples = [s for s in lines[i + 1 :] if s.strip()]
+            break
+    log(f"目标端多余路径已删除 ✔（{dst_label} 去掉 {count} 处源端没有的目录/文件）")
+    if samples:
+        preview = "，".join(samples[:12])
+        more = "…" if len(samples) > 12 or count > 12 else ""
+        log(f"删除示例: {preview}{more}")
 
 
 def normalize_mirror(mirror: Optional[str]) -> str:
@@ -2019,16 +2229,26 @@ def run_sync(
                         {
                             "percent": 100,
                             "phase": "finalize",
-                            "text": "rclone 已结束，正在对齐符号链接/可执行权限（收尾）…",
+                            "text": "rclone 已结束，正在对齐目录树/链接/权限（收尾）…",
                         }
                     )
                 except Exception:
                     pass
-            log("rclone 内容同步已结束，开始收尾（对齐链接/权限；此时尚未全部完成）…")
+            log("rclone 内容同步已结束，开始收尾（对齐目录树/链接/权限；此时尚未全部完成）…")
             if mirror_mode:
                 log(
                     "单向覆盖的内容传输已完成。收尾结束后若还要日常双向同步，请加 --resync 重建基准。",
                     "WARN",
+                )
+                # 排除规则会留下目标端多出来的空壳目录；镜像要求目录树与源端一致
+                prune_mirror_dest_extras(
+                    cfg,
+                    host_a,
+                    host_b,
+                    remote_root,
+                    connect_timeout,
+                    mirror_mode,
+                    log,
                 )
             # rclone SFTP 既不能可靠保留真 symlink，也不能写 mode；
             # 内容同步成功后用 SSH 把链接和 +x 对齐。

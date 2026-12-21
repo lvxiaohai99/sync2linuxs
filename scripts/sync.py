@@ -16,6 +16,8 @@
                               # 强制单向：整个目录以 A 为准覆盖到 B（B 多出来的会被删）
   python sync.py --path git_code --mirror a-to-b --force --no-exclude
                               # 同上，且忽略 .syncignore，完整镜像
+  python sync.py --path git_code --transfer copy-a-to-b --delete-extra --force
+                              # 复制 A→B，并删除 B 上源端没有的多余文件
 
 配置全部来自项目根目录 config.json（可参考 config.example.json）。
 """
@@ -877,6 +879,9 @@ def ssh_exec(
     )
 
 
+# 收尾扫描权限/链接的 SSH 超时。大仓库以前 180 秒不够，超时后会跳过对齐却仍报完成。
+_ATTR_SCAN_TIMEOUT = 600
+
 # 收尾 find 跳过这些目录：与 .syncignore 一致，且常含大量无关 symlink，扫它们易卡住/拖慢
 _FIND_PRUNE_DIRS = (
     ".git",  # 对象库极大；链接对齐不需要扫整个 .git
@@ -934,7 +939,7 @@ def list_remote_executables(
         _remote_bash(script),
         connect_timeout,
         log,
-        command_timeout=180,
+        command_timeout=_ATTR_SCAN_TIMEOUT,
     )
     if code != 0:
         raise RuntimeError(f"列出可执行文件失败 (exit {code}): {err.strip() or out.strip()}")
@@ -978,7 +983,7 @@ echo "$n"
         connect_timeout,
         log,
         stdin_data=payload + ("\n" if payload else ""),
-        command_timeout=300,
+        command_timeout=_ATTR_SCAN_TIMEOUT,
     )
     if code != 0:
         raise RuntimeError(f"chmod 失败 (exit {code}): {err.strip() or out.strip()}")
@@ -989,6 +994,184 @@ echo "$n"
         return 0
 
 
+def parse_mode_record(line: str) -> Optional[Tuple[str, str]]:
+    """解析「相对路径<TAB>八进制权限」；格式不对就丢弃。"""
+    raw = (line or "").strip("\r\n")
+    if not raw or "\t" not in raw:
+        return None
+    rel, mode = raw.split("\t", 1)
+    rel = rel.strip().replace("\\", "/")
+    mode = mode.strip()
+    if not rel or rel.startswith("/") or ".." in rel.split("/"):
+        return None
+    if not mode or any(ch not in "01234567" for ch in mode) or len(mode) not in (3, 4):
+        return None
+    return rel, mode
+
+
+def list_remote_file_modes(
+    server: Dict[str, Any],
+    host: str,
+    remote_root: str,
+    connect_timeout: float,
+    log,
+) -> Dict[str, str]:
+    """列出远端普通文件的权限位：相对路径 → 八进制 mode（不跟随符号链接）。"""
+    root = remote_root.strip("/")
+    prune = _find_prune_clause()
+    script = (
+        f'cd "$HOME/{root}" 2>/dev/null || exit 0; '
+        f"find -P . {prune} -o -type f -printf '%P\\t%m\\n' 2>/dev/null"
+    )
+    code, out, err = ssh_exec(
+        server,
+        host,
+        _remote_bash(script),
+        connect_timeout,
+        log,
+        command_timeout=_ATTR_SCAN_TIMEOUT,
+    )
+    if code != 0:
+        raise RuntimeError(f"列出文件权限失败 (exit {code}): {err.strip() or out.strip()}")
+    result: Dict[str, str] = {}
+    for line in out.splitlines():
+        parsed = parse_mode_record(line)
+        if parsed:
+            result[parsed[0]] = parsed[1]
+    return result
+
+
+def apply_remote_file_modes(
+    server: Dict[str, Any],
+    host: str,
+    remote_root: str,
+    modes: Dict[str, str],
+    connect_timeout: float,
+    log,
+) -> int:
+    """
+    在远端按快照恢复普通文件权限。
+    stdin 每行：相对路径<TAB>八进制权限。目标上不存在的路径跳过。
+    """
+    root = remote_root.strip("/")
+    lines_out: List[str] = []
+    for path, mode in sorted(modes.items()):
+        parsed = parse_mode_record(f"{path}\t{mode}")
+        if not parsed:
+            continue
+        lines_out.append(f"{parsed[0]}\t{parsed[1]}")
+    payload = "\n".join(lines_out)
+    remote_cmd = _remote_bash(
+        f"""
+set +e
+cd "$HOME/{root}" || exit 1
+n=0
+while IFS=$'\\t' read -r path mode; do
+  path=${{path%$'\\r'}}
+  mode=${{mode%$'\\r'}}
+  [ -n "$path" ] || continue
+  [ -n "$mode" ] || continue
+  [ -f "$path" ] || continue
+  chmod "$mode" -- "$path" 2>/dev/null && n=$((n+1))
+done
+echo "$n"
+""".strip()
+    )
+    code, out, err = ssh_exec(
+        server,
+        host,
+        remote_cmd,
+        connect_timeout,
+        log,
+        stdin_data=payload + ("\n" if payload else ""),
+        command_timeout=_ATTR_SCAN_TIMEOUT,
+    )
+    if code != 0:
+        raise RuntimeError(f"恢复文件权限失败 (exit {code}): {err.strip() or out.strip()}")
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    try:
+        return int(lines[-1]) if lines else 0
+    except ValueError:
+        return 0
+
+
+def snapshot_source_attrs(
+    cfg: Dict[str, Any],
+    host_a: str,
+    host_b: str,
+    remote_root: str,
+    direction: str,
+    connect_timeout: float,
+    log,
+    want_modes: bool,
+    want_links: bool,
+) -> Dict[str, Any]:
+    """
+    复制/移动开始前记录源端属性。
+    移动会删源，收尾时再扫源端会得到空结果，权限和符号链接就补不回去。
+    """
+    servers = cfg["servers"]
+    if direction == "a-to-b":
+        server, host, label = servers["A"], host_a, "A"
+    else:
+        server, host, label = servers["B"], host_b, "B"
+    snap: Dict[str, Any] = {"label": label, "modes": None, "links": None}
+    if want_modes:
+        log(f"传输前记录 {label} 文件权限…")
+        snap["modes"] = list_remote_file_modes(
+            server, host, remote_root, connect_timeout, log
+        )
+        log(f"已记录 {label} 文件权限 {len(snap['modes'])} 个")
+    if want_links:
+        log(f"传输前记录 {label} 符号链接…")
+        snap["links"] = list_remote_symlinks(
+            server, host, remote_root, connect_timeout, log
+        )
+        log(f"已记录 {label} 符号链接 {len(snap['links'])} 个")
+    return snap
+
+
+def plan_bisync_mode_restore(
+    before_a: Dict[str, str],
+    before_b: Dict[str, str],
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """
+    双向同步后该写回哪些权限。
+    同步前这边就有的文件，恢复这边原来的权限；
+    同步后才从对面过来的新文件，用对面同步前的权限。
+    """
+    restore_a = dict(before_a or {})
+    restore_b = dict(before_b or {})
+    for path, mode in (before_b or {}).items():
+        restore_a.setdefault(path, mode)
+    for path, mode in (before_a or {}).items():
+        restore_b.setdefault(path, mode)
+    return restore_a, restore_b
+
+
+def snapshot_both_modes(
+    cfg: Dict[str, Any],
+    host_a: str,
+    host_b: str,
+    remote_root: str,
+    connect_timeout: float,
+    log,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """双向同步开始前分别记录 A/B 的文件权限。"""
+    servers = cfg["servers"]
+    log("传输前记录 A 文件权限…")
+    modes_a = list_remote_file_modes(
+        servers["A"], host_a, remote_root, connect_timeout, log
+    )
+    log(f"已记录 A 文件权限 {len(modes_a)} 个")
+    log("传输前记录 B 文件权限…")
+    modes_b = list_remote_file_modes(
+        servers["B"], host_b, remote_root, connect_timeout, log
+    )
+    log(f"已记录 B 文件权限 {len(modes_b)} 个")
+    return modes_a, modes_b
+
+
 def reconcile_executable_bits(
     cfg: Dict[str, Any],
     host_a: str,
@@ -997,17 +1180,65 @@ def reconcile_executable_bits(
     connect_timeout: float,
     log,
     mirror: str = "",
-) -> None:
+    prelisted_modes: Optional[Dict[str, str]] = None,
+    prelisted_modes_a: Optional[Dict[str, str]] = None,
+    prelisted_modes_b: Optional[Dict[str, str]] = None,
+) -> bool:
     """
-    rclone SFTP 不会保留 Unix 可执行位。同步成功后：
-    1) 收集 A/B 上已有 +x 的文件；双向取并集两边 chmod；镜像只按源端写目标端
-    2) 再对 *.sh 等脚本后缀做兜底 +x
+    rclone SFTP 不会保留 Unix 权限位。同步成功后：
+    1) 有传输前快照时，按源端完整权限写回目标端（含 +x，以及 644/755 等）
+    2) 否则收集 A/B 上已有 +x 的文件；双向取并集两边 chmod；镜像只按源端写目标端
+    不再对全部 *.sh 兜底加 +x，避免把仓库里记成 100644 的脚本改脏。
     """
     servers = cfg["servers"]
     server_a = servers["A"]
     server_b = servers["B"]
     mirror_mode = (mirror or "").strip().lower()
     log(f"对齐可执行权限（范围: {remote_root}）…")
+
+    if prelisted_modes is not None and mirror_mode in ("a-to-b", "b-to-a"):
+        try:
+            if mirror_mode == "a-to-b":
+                n_b = apply_remote_file_modes(
+                    server_b, host_b, remote_root, prelisted_modes, connect_timeout, log
+                )
+                log(
+                    f"已按传输前快照恢复 B 的文件权限 ✔（{len(prelisted_modes)} 条记录，实际 chmod {n_b} 次；未改 A）"
+                )
+            else:
+                n_a = apply_remote_file_modes(
+                    server_a, host_a, remote_root, prelisted_modes, connect_timeout, log
+                )
+                log(
+                    f"已按传输前快照恢复 A 的文件权限 ✔（{len(prelisted_modes)} 条记录，实际 chmod {n_a} 次；未改 B）"
+                )
+        except Exception as exc:
+            log(f"按快照恢复文件权限失败（文件内容已同步，权限可能仍不一致）: {exc}", "ERROR")
+            return False
+        return True
+
+    if (
+        not mirror_mode
+        and prelisted_modes_a is not None
+        and prelisted_modes_b is not None
+    ):
+        restore_a, restore_b = plan_bisync_mode_restore(
+            prelisted_modes_a, prelisted_modes_b
+        )
+        try:
+            n_a = apply_remote_file_modes(
+                server_a, host_a, remote_root, restore_a, connect_timeout, log
+            )
+            n_b = apply_remote_file_modes(
+                server_b, host_b, remote_root, restore_b, connect_timeout, log
+            )
+            log(
+                f"已按传输前快照恢复文件权限 ✔（A chmod {n_a} 次，B chmod {n_b} 次）"
+            )
+            return True
+        except Exception as exc:
+            log(f"按快照恢复双向权限失败（文件内容已同步，权限可能仍不一致）: {exc}", "ERROR")
+            return False
 
     try:
         if mirror_mode == "a-to-b":
@@ -1039,8 +1270,8 @@ def reconcile_executable_bits(
                 f"（仅 A 有 {len(only_a)}，仅 B 有 {len(only_b)}）"
             )
     except Exception as exc:
-        log(f"读取可执行位失败，已跳过权限对齐: {exc}", "WARN")
-        return
+        log(f"读取可执行位失败，权限未能对齐: {exc}", "ERROR")
+        return False
 
     try:
         if mirror_mode == "a-to-b":
@@ -1061,8 +1292,10 @@ def reconcile_executable_bits(
                 server_b, host_b, remote_root, wanted, connect_timeout, log
             )
             log(f"可执行权限已对齐 ✔（A 处理约 {n_a} 次，B 处理约 {n_b} 次）")
+        return True
     except Exception as exc:
-        log(f"写入可执行位失败（文件内容已同步，仅权限可能仍缺 +x）: {exc}", "WARN")
+        log(f"写入可执行位失败（文件内容已同步，仅权限可能仍缺 +x）: {exc}", "ERROR")
+        return False
 
 
 def list_remote_symlinks(
@@ -1088,7 +1321,7 @@ def list_remote_symlinks(
         _remote_bash(script),
         connect_timeout,
         log,
-        command_timeout=180,
+        command_timeout=_ATTR_SCAN_TIMEOUT,
     )
     if code != 0:
         raise RuntimeError(f"列出符号链接失败 (exit {code}): {err.strip() or out.strip()}")
@@ -1203,7 +1436,7 @@ echo "$n"
         connect_timeout,
         log,
         stdin_data=payload + ("\n" if payload else ""),
-        command_timeout=300,
+        command_timeout=_ATTR_SCAN_TIMEOUT,
     )
     if code != 0:
         raise RuntimeError(f"重建符号链接失败 (exit {code}): {err.strip() or out.strip()}")
@@ -1223,12 +1456,14 @@ def reconcile_symlinks(
     conflict_mode: str,
     log,
     mirror: str = "",
-) -> None:
+    prelisted_links: Optional[Dict[str, Tuple[str, float]]] = None,
+) -> bool:
     """
     rclone 稳定版 SFTP 不能在两端之间保留「真实符号链接」。
     同步成功后用 SSH 收集两边链接并重建，避免被跟成普通文件。
 
     mirror=a-to-b / b-to-a 时只按源端链接对齐（否则会把目标端上万条旧链接合进来，收尾极慢）。
+    复制/移动可传入传输前快照：移动删源后再扫源端会得到空结果。
     """
     servers = cfg["servers"]
     server_a = servers["A"]
@@ -1237,7 +1472,13 @@ def reconcile_symlinks(
     log(f"对齐符号链接（范围: {remote_root}）…")
 
     try:
-        if mirror_mode == "a-to-b":
+        if prelisted_links is not None and mirror_mode in ("a-to-b", "b-to-a"):
+            merged = {p: t for p, (t, _) in prelisted_links.items()}
+            src_label = "A" if mirror_mode == "a-to-b" else "B"
+            log(
+                f"传输前快照：只按 {src_label} 的 {len(merged)} 个符号链接对齐目标端"
+            )
+        elif mirror_mode == "a-to-b":
             log("读取 A 符号链接…")
             map_a = list_remote_symlinks(server_a, host_a, remote_root, connect_timeout, log)
             map_b = {}
@@ -1260,12 +1501,12 @@ def reconcile_symlinks(
                 f"（冲突策略 {conflict_mode}）"
             )
     except Exception as exc:
-        log(f"读取符号链接失败，已跳过链接对齐: {exc}", "WARN")
-        return
+        log(f"读取符号链接失败，链接未能对齐: {exc}", "ERROR")
+        return False
 
     if not merged:
         log("无符号链接需要对齐")
-        return
+        return True
 
     try:
         # 镜像只写目标端，避免把目标侧多出来的链接/目录结构写回源端
@@ -1292,8 +1533,10 @@ def reconcile_symlinks(
                 server_b, host_b, remote_root, merged, connect_timeout, log
             )
             log(f"符号链接已对齐 ✔（A 新建/更新 {n_a}，B 新建/更新 {n_b}）")
+        return True
     except Exception as exc:
-        log(f"写入符号链接失败（文件内容已同步，链接可能仍不一致）: {exc}", "WARN")
+        log(f"写入符号链接失败（文件内容已同步，链接可能仍不一致）: {exc}", "ERROR")
+        return False
 
 
 def list_remote_rel_paths(
@@ -1336,7 +1579,7 @@ def prune_mirror_dest_extras(
     connect_timeout: float,
     mirror_mode: str,
     log,
-) -> None:
+) -> bool:
     """
     镜像覆盖后：删掉目标端上「源端没有」的路径。
 
@@ -1346,7 +1589,7 @@ def prune_mirror_dest_extras(
     """
     mode = (mirror_mode or "").strip().lower()
     if mode not in ("a-to-b", "b-to-a"):
-        return
+        return True
     servers = cfg["servers"]
     if mode == "a-to-b":
         src_server, src_host = servers["A"], host_a
@@ -1363,8 +1606,8 @@ def prune_mirror_dest_extras(
             src_server, src_host, remote_root, connect_timeout, log
         )
     except Exception as exc:
-        log(f"读取源端目录树失败，无法删除目标端多余目录: {exc}", "WARN")
-        return
+        log(f"读取源端目录树失败，无法删除目标端多余目录: {exc}", "ERROR")
+        return False
 
     payload = "\n".join(sorted(src_paths))
     root = remote_root.strip("/")
@@ -1411,14 +1654,14 @@ printf '%s' "$samples"
             command_timeout=600,
         )
     except Exception as exc:
-        log(f"删除目标端多余路径失败: {exc}", "WARN")
-        return
+        log(f"删除目标端多余路径失败: {exc}", "ERROR")
+        return False
     if code != 0:
         log(
             f"删除目标端多余路径失败 (exit {code}): {err.strip() or out.strip()}",
-            "WARN",
+            "ERROR",
         )
-        return
+        return False
     lines = [ln.rstrip("\r") for ln in out.splitlines()]
     count = 0
     samples: List[str] = []
@@ -1435,6 +1678,7 @@ printf '%s' "$samples"
         preview = "，".join(samples[:12])
         more = "…" if len(samples) > 12 or count > 12 else ""
         log(f"删除示例: {preview}{more}")
+    return True
 
 
 def normalize_mirror(mirror: Optional[str]) -> str:
@@ -1549,10 +1793,14 @@ def remote_path_size(
     rel_path: str = "",
     rclone: Optional[Path] = None,
     timeout: float = 120.0,
+    proc_set: Optional[Set[Any]] = None,
+    should_cancel=None,
 ) -> Dict[str, int]:
     """
     用 rclone size --json 统计远端路径体积。
     返回 {"bytes": int, "count": int}；失败抛异常。
+    proc_set 若传入，会登记正在跑的 rclone 进程，方便界面关闭时立刻杀掉。
+    should_cancel 返回 True 时立刻停止，避免关窗口后还继续算大小。
     """
     side = side.upper()
     if side not in ("A", "B"):
@@ -1564,18 +1812,37 @@ def remote_path_size(
     remote_spec = build_remote_path(srv["remote"], host, remote_root)
     rclone = rclone or find_rclone(cfg, auto_download=False)
     cmd = [str(rclone), "size", remote_spec, "--json", "--sftp-skip-links"]
-    proc = subprocess.run(
+    if callable(should_cancel) and should_cancel():
+        raise RuntimeError("已取消目录大小统计")
+    proc = subprocess.Popen(
         cmd,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout,
     )
+    if proc_set is not None:
+        proc_set.add(proc)
+    if callable(should_cancel) and should_cancel():
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.communicate()
+            raise TimeoutError(f"rclone size 超时（>{int(timeout)}s）: {remote_spec}") from exc
+    finally:
+        if proc_set is not None:
+            proc_set.discard(proc)
     if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip()
+        err = (stderr or stdout or "").strip()
         raise RuntimeError(err or f"rclone size exit {proc.returncode}")
-    data = json.loads(proc.stdout or "{}")
+    data = json.loads(stdout or "{}")
     return {
         "bytes": int(data.get("bytes") or 0),
         "count": int(data.get("count") or 0),
@@ -1858,11 +2125,14 @@ def run_transfer(
     dry_run: bool = False,
     path: Optional[str] = None,
     no_exclude: bool = False,
+    delete_extra: bool = False,
+    force: bool = False,
     log_callback=None,
     progress_callback=None,
 ) -> int:
     """
-    单向复制或移动（rclone copy / move），不删目标端多余文件。
+    单向复制或移动。
+    默认复制不删目标端多余文件；delete_extra=True 时复制会删掉目标端源端没有的文件。
     move 会删除源端已成功传走的文件。
     """
     cfg = load_config()
@@ -1898,6 +2168,11 @@ def run_transfer(
         log(f"========== {verb}开始 (范围: {scope}, 方向: {arrow}, OS: {detect_os()}) ==========")
         if action == "move":
             log("警告：移动会在传输成功后删除源端文件。", "WARN")
+        if delete_extra and action != "copy":
+            log("删除目标端多余文件只用于复制，本次移动忽略该选项", "WARN")
+            delete_extra = False
+        if delete_extra:
+            log("已启用复制覆盖：目标端多出来的文件/目录会被删除", "WARN")
 
         host_a, host_b = probe_hosts(cfg, log)
         if not host_a:
@@ -1923,9 +2198,10 @@ def run_transfer(
         write_rclone_config(cfg, host_a, host_b, rclone, log)
         extra = list((cfg.get("rclone") or {}).get("extra_args") or [])
 
+        rclone_action = "sync" if delete_extra else action  # 覆盖复制用 sync，才会删目标多余文件
         cmd = [
             str(rclone),
-            action,  # copy | move
+            rclone_action,  # copy | move | sync
             src,
             dst,
             "--verbose",
@@ -1945,13 +2221,53 @@ def run_transfer(
             "--transfers",
             str(int(cfg.get("transfers") or 2)),
             "--sftp-skip-links",
-        ] + exclude_args + extra
+        ]
+        if delete_extra:
+            if force:
+                log("已启用 --force：复制覆盖不限制目标端删除数量", "WARN")
+            else:
+                safety_n = max(int(cfg.get("max_delete_pct") or 25), 25)
+                cmd += ["--max-delete", str(safety_n)]
+                log(
+                    f"复制覆盖未加 --force：最多删除 {safety_n} 个多余文件；要删干净请勾选 Force",
+                    "WARN",
+                )
+        cmd += exclude_args + extra
 
         log(f"{verb}：{src} → {dst}")
         log("执行: " + " ".join(cmd))
         if dry_run:
             log("dry-run：不真正调用 rclone")
             return 0
+
+        connect_timeout = float(cfg.get("connect_timeout_sec") or 10)
+        want_links = cfg_flag_on(cfg, "preserve_links", True)
+        want_modes = cfg_flag_on(cfg, "preserve_exec", True)
+        src_attrs: Optional[Dict[str, Any]] = None
+        # 必须在 rclone 之前记下源端权限/链接。移动成功后源文件会被删掉，
+        # 收尾再扫源端会得到 0 条，目标端就会丢掉 +x，git 显示“已修改”。
+        if want_links or want_modes:
+            try:
+                src_attrs = snapshot_source_attrs(
+                    cfg,
+                    host_a,
+                    host_b,
+                    remote_root,
+                    direction,
+                    connect_timeout,
+                    log,
+                    want_modes=want_modes,
+                    want_links=want_links,
+                )
+            except Exception as exc:
+                if action == "move":
+                    log(
+                        f"移动前无法记录源端文件属性，已取消本次移动，避免删源后无法恢复权限/链接: {exc}",
+                        "ERROR",
+                    )
+                    return 1
+                log(f"复制前记录源端属性失败，收尾改回传输后扫描源端: {exc}", "WARN")
+                src_attrs = None
 
         code = run_rclone_process(cmd, log_file, log, progress_callback=progress_callback)
         if code == 0:
@@ -1967,11 +2283,27 @@ def run_transfer(
                 except Exception:
                     pass
             log(f"rclone {verb}内容已传完，开始收尾（尚未全部结束）…")
-            # 复制/移动后尽量对齐链接与可执行位（按源端为准）
+            finalize_ok = True
+            if delete_extra:
+                if not prune_mirror_dest_extras(
+                    cfg,
+                    host_a,
+                    host_b,
+                    remote_root,
+                    connect_timeout,
+                    direction,
+                    log,
+                ):
+                    finalize_ok = False
+            # 复制/移动后按源端快照对齐链接与权限；没有快照时退回传输后扫描
             link_mode = "a-wins" if direction == "a-to-b" else "b-wins"
-            connect_timeout = float(cfg.get("connect_timeout_sec") or 10)
-            if cfg_flag_on(cfg, "preserve_links", True):
-                reconcile_symlinks(
+            pre_links = None
+            pre_modes = None
+            if src_attrs is not None:
+                pre_links = src_attrs.get("links")
+                pre_modes = src_attrs.get("modes")
+            if want_links:
+                if not reconcile_symlinks(
                     cfg,
                     host_a,
                     host_b,
@@ -1980,9 +2312,11 @@ def run_transfer(
                     link_mode,
                     log,
                     mirror=direction,
-                )
-            if cfg_flag_on(cfg, "preserve_exec", True):
-                reconcile_executable_bits(
+                    prelisted_links=pre_links,
+                ):
+                    finalize_ok = False
+            if want_modes:
+                if not reconcile_executable_bits(
                     cfg,
                     host_a,
                     host_b,
@@ -1990,7 +2324,12 @@ def run_transfer(
                     connect_timeout,
                     log,
                     mirror=direction,
-                )
+                    prelisted_modes=pre_modes,
+                ):
+                    finalize_ok = False
+            if not finalize_ok:
+                log(f"{verb}的文件已传输，但收尾（删多余/链接/权限）失败，本次不算全部完成", "ERROR")
+                return 1
             log(f"{verb}全部完成 ✔（含收尾）")
             if progress_callback:
                 try:
@@ -2221,6 +2560,40 @@ def run_sync(
             log("dry-run：不真正调用 rclone")
             return 0
 
+        want_links = cfg_flag_on(cfg, "preserve_links", True)
+        want_modes = cfg_flag_on(cfg, "preserve_exec", True)
+        pre_modes_a: Optional[Dict[str, str]] = None
+        pre_modes_b: Optional[Dict[str, str]] = None
+        pre_links: Optional[Dict[str, Tuple[str, float]]] = None
+        # 双向/镜像也在传输前记下权限。rclone 写文件会丢掉原来的 mode。
+        if want_modes or (want_links and mirror_mode):
+            try:
+                if mirror_mode:
+                    snap = snapshot_source_attrs(
+                        cfg,
+                        host_a,
+                        host_b,
+                        remote_root,
+                        mirror_mode,
+                        connect_timeout,
+                        log,
+                        want_modes=want_modes,
+                        want_links=want_links,
+                    )
+                    pre_modes_a = snap.get("modes") if mirror_mode == "a-to-b" else None
+                    pre_modes_b = snap.get("modes") if mirror_mode == "b-to-a" else None
+                    pre_links = snap.get("links")
+                elif want_modes:
+                    pre_modes_a, pre_modes_b = snapshot_both_modes(
+                        cfg, host_a, host_b, remote_root, connect_timeout, log
+                    )
+            except Exception as exc:
+                log(
+                    f"同步前无法记录文件属性，已取消本次同步，避免传完后补不回权限: {exc}",
+                    "ERROR",
+                )
+                return 1
+
         code = run_rclone_process(cmd, log_file, log, progress_callback=progress_callback)
         if code == 0:
             if progress_callback:
@@ -2235,13 +2608,14 @@ def run_sync(
                 except Exception:
                     pass
             log("rclone 内容同步已结束，开始收尾（对齐目录树/链接/权限；此时尚未全部完成）…")
+            finalize_ok = True
             if mirror_mode:
                 log(
                     "单向覆盖的内容传输已完成。收尾结束后若还要日常双向同步，请加 --resync 重建基准。",
                     "WARN",
                 )
                 # 排除规则会留下目标端多出来的空壳目录；镜像要求目录树与源端一致
-                prune_mirror_dest_extras(
+                if not prune_mirror_dest_extras(
                     cfg,
                     host_a,
                     host_b,
@@ -2249,16 +2623,17 @@ def run_sync(
                     connect_timeout,
                     mirror_mode,
                     log,
-                )
+                ):
+                    finalize_ok = False
             # rclone SFTP 既不能可靠保留真 symlink，也不能写 mode；
-            # 内容同步成功后用 SSH 把链接和 +x 对齐。
-            if cfg_flag_on(cfg, "preserve_links", True):
+            # 内容同步成功后用 SSH 把链接和权限对齐。
+            if want_links:
                 link_mode = conflict_mode
                 if mirror_mode == "a-to-b":
                     link_mode = "a-wins"
                 elif mirror_mode == "b-to-a":
                     link_mode = "b-wins"
-                reconcile_symlinks(
+                if not reconcile_symlinks(
                     cfg,
                     host_a,
                     host_b,
@@ -2267,12 +2642,14 @@ def run_sync(
                     link_mode,
                     log,
                     mirror=mirror_mode,
-                )
+                    prelisted_links=pre_links if mirror_mode else None,
+                ):
+                    finalize_ok = False
             else:
                 log("已关闭 preserve_links，跳过符号链接对齐")
 
-            if cfg_flag_on(cfg, "preserve_exec", True):
-                reconcile_executable_bits(
+            if want_modes:
+                if not reconcile_executable_bits(
                     cfg,
                     host_a,
                     host_b,
@@ -2280,9 +2657,18 @@ def run_sync(
                     connect_timeout,
                     log,
                     mirror=mirror_mode,
-                )
+                    prelisted_modes=(pre_modes_a if mirror_mode == "a-to-b" else pre_modes_b)
+                    if mirror_mode
+                    else None,
+                    prelisted_modes_a=None if mirror_mode else pre_modes_a,
+                    prelisted_modes_b=None if mirror_mode else pre_modes_b,
+                ):
+                    finalize_ok = False
             else:
                 log("已关闭 preserve_exec，跳过可执行权限对齐")
+            if not finalize_ok:
+                log("文件内容已同步，但收尾（删多余/链接/权限）失败，本次不算全部完成", "ERROR")
+                return 1
             log("同步全部完成 ✔（含收尾，进程将退出）")
             if progress_callback:
                 try:
@@ -2523,7 +2909,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument(
         "--transfer",
         default="",
-        help="单向复制/移动：copy-a-to-b / copy-b-to-a / move-a-to-b / move-b-to-a（不删目标多余文件）",
+        help="单向复制/移动：copy-a-to-b / copy-b-to-a / move-a-to-b / move-b-to-a",
+    )
+    parser.add_argument(
+        "--delete-extra",
+        action="store_true",
+        help="配合 --transfer copy-*：删除目标端源端没有的多余文件（类似覆盖）",
     )
     parser.add_argument("--gui", action="store_true", help="打开图形界面（双目录浏览与操作）")
     parser.add_argument("--show-config", action="store_true", help="打印解析后的配置并退出")
@@ -2585,6 +2976,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 dry_run=args.dry_run,
                 path=one_path,
                 no_exclude=args.no_exclude,
+                delete_extra=args.delete_extra,
+                force=args.force,
             )
         else:
             code = run_sync(

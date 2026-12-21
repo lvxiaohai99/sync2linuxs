@@ -93,7 +93,7 @@ python scripts/sync.py
 
 ### 图形界面（推荐更灵活操作）
 
-双栏列出服务器 A / B 的 `sync` 目录，可选双向同步、单向镜像、复制、移动，并在界面里改服务器地址：
+双栏列出服务器 A / B 的 `sync` 目录，可选双向同步、单向镜像、复制、移动，并在界面里改服务器地址。复制默认不删目标端多余文件；勾选 **复制时删除多余** 后，目标端多出来的文件会被删掉，效果类似覆盖：
 
 ```powershell
 # Windows
@@ -135,8 +135,8 @@ pip install -r scripts/requirements-gui.txt
 | `hosts` | 多 IP，按顺序探测，谁通连谁 |
 | `sync_dir` | 远端目录名，默认 `sync` → `~/sync` |
 | `conflict_mode` | 默认冲突策略：`keep-both` / `newer` / `a-wins` / `b-wins`（含 `--resync` 时的 `--resync-mode`，否则裸 resync 会固定偏 A） |
-| `preserve_links` | 默认 `true`：rclone **跳过跟随**符号链接，同步后再用 SSH 把两边真实 symlink 对齐（稳定版 SFTP 不能直接保留真链接） |
-| `preserve_exec` | 默认 `true`：同步后再对齐可执行权限（`+x`）。rclone SFTP 写不了 mode |
+| `preserve_links` | 默认 `true`：rclone **跳过跟随**符号链接，同步后再用 SSH 把两边真实 symlink 对齐（稳定版 SFTP 不能直接保留真链接）。复制/移动会在传输前记下源端链接 |
+| `preserve_exec` | 默认 `true`：同步后再对齐文件权限。rclone SFTP 写不了 mode。复制/移动会在传输前记下源端权限，移动删源后仍按这份记录写回目标端 |
 | `key_file` | SSH 私钥；没有就 `""` |
 | `password` | 无密钥时的 SSH 密码（若用密码且要对齐链接/`+x`，需本机 `pip install paramiko`） |
 | `schedule.times` | 定时同步时间（Windows 计划任务 / Mac·Linux cron） |
@@ -173,6 +173,7 @@ pip install -r scripts/requirements-gui.txt
 # 或任意系统直接：
 python scripts/sync.py --path utils --mirror a-to-b --force --no-exclude
 python scripts/sync.py --path ops,x509 --conflict a-wins
+python scripts/sync.py --path utils --transfer copy-a-to-b --delete-extra --force
 ```
 
 | 参数 | 含义 |
@@ -182,6 +183,7 @@ python scripts/sync.py --path ops,x509 --conflict a-wins
 | `-Mirror` / `--mirror` | **强制单向整目录覆盖**：`a-to-b`=A→B，`b-to-a`=B→A |
 | `-NoFilter` / `--no-exclude` | 忽略 `.syncignore`，本次不做排除（完整镜像） |
 | `-ForceLargeDelete` / `--force` | 允许大批量删除目标端多余文件 |
+| `--transfer copy-a-to-b --delete-extra` | 复制并删除目标端多余文件（类似覆盖；不勾 `--force` 时删除数量有上限） |
 
 区别（很重要）：
 
@@ -237,14 +239,18 @@ python scripts/sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
 
 ---
 
-**版本：** 2.11  
+**版本：** 2.14  
 **最后更新：** 2026-12-17
 
 ### 近期说明
 
+- **关闭同步窗口会立刻结束后台算目录大小的任务**。以前窗口关了，终端还要等这些 rclone 算完，看起来像程序没退出。
+- **双向同步 / 镜像也会在传输前记下权限，并按完整权限写回**。以前只补 `+x`，而且收尾超时后仍显示“全部完成”。现在权限记录失败会取消本次同步；收尾失败会明确报失败。
+- **复制可勾选「复制时删除多余」**：目标端有、源端没有的文件会被删掉，效果类似覆盖。不勾选时，复制仍保留目标端多出来的文件。
+- **复制/移动会保留源端文件权限和符号链接**：rclone 传文件时不带 Linux 权限。旧逻辑在传输结束后再扫源端；「移动」这时已经删掉源文件，目标端脚本会丢掉 `+x`，Git 就会显示“已修改”。现在传输前先记下源端权限和链接，完成后再写回目标端。权限记录失败时，移动会取消，避免源文件删了却补不回属性。
 - `.so` 等编译产物默认不同步（见 `.syncignore`）
 - `rootfs` **仍同步**；排除坏链接/运行时目录（见 `.syncignore`）
-- Windows / macOS / Linux **同一套参数**：`--path`、`--conflict`、`--mirror`、`--no-exclude`、`--force`、`--resync`
+- Windows / macOS / Linux **同一套参数**：`--path`、`--conflict`、`--mirror`、`--no-exclude`、`--force`、`--resync`、`--transfer`、`--delete-extra`
 - 改完 `.syncignore` 或上次失败后，对该范围重建：`./scripts/<系统>/... --path git_code --resync`
 - **符号链接 / 可执行权限**：rclone SFTP 不能可靠保留真 symlink 与 mode。现默认 `skip_links` + 同步后 SSH 对齐（`preserve_links` / `preserve_exec`）。双向会合并两边再写回；**单向镜像只按源端对齐、只写目标端**（避免把 B 上多出来的链接写回 A）。刚升级建议对本范围 `-Resync` 一次
 - 权限/链接对齐经 SSH **二进制** stdin 传路径（避免 Windows 把 `\n` 变成 `\r\n` 导致链接目标带 `\r`、git 误报修改）；可执行位只给「本来就是 +x」的文件，不再对全部 `*.sh` 兜底加权限

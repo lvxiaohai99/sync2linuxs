@@ -645,9 +645,12 @@ class SyncGUI(_RootBase):
         self._clearing_other = False  # 清另一侧高亮时，忽略它发出的选中事件
         self._log_q: queue.Queue = queue.Queue()
         self._progress_q: queue.Queue = queue.Queue()
+        self._closing = False
+        self._size_procs: Set[Any] = set()
         self._size_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="dir-size")
 
         self._build()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._tune_treeview_style()
         self._apply_log_colors()
         self.after(120, self._bootstrap)
@@ -660,7 +663,7 @@ class SyncGUI(_RootBase):
         m_file.add_command(label="服务器配置…", command=self.open_config)
         m_file.add_command(label="重新连接并刷新", command=self.connect_and_refresh)
         m_file.add_separator()
-        m_file.add_command(label="退出", command=self.destroy)
+        m_file.add_command(label="退出", command=self._on_close)
         menubar.add_cascade(label="文件", menu=m_file)
 
         m_view = tk.Menu(menubar, tearoff=0)
@@ -749,11 +752,13 @@ class SyncGUI(_RootBase):
         self.resync_var = tk.BooleanVar(value=False)
         self.dry_var = tk.BooleanVar(value=False)
         self.no_excl_var = tk.BooleanVar(value=False)
+        self.delete_extra_var = tk.BooleanVar(value=False)
         for text, var in (
             ("Force 大批量删除", self.force_var),
             ("Resync", self.resync_var),
             ("Dry-run", self.dry_var),
             ("忽略 .syncignore", self.no_excl_var),
+            ("复制时删除多余", self.delete_extra_var),
         ):
             ttk.Checkbutton(opt, text=text, variable=var).pack(side=tk.LEFT, padx=6)
 
@@ -1127,7 +1132,7 @@ class SyncGUI(_RootBase):
     ) -> None:
         """后台并行 rclone size，能算出来的目录就填大小。"""
         dirs = [e for e in entries if e.get("is_dir") and e.get("name")]
-        if not dirs:
+        if not dirs or self._closing:
             return
         gen = pane._size_gen
         pane._size_pending = len(dirs)
@@ -1135,19 +1140,52 @@ class SyncGUI(_RootBase):
         rclone = self.rclone
 
         def one(name: str) -> None:
+            if self._closing:
+                return
             child = f"{rel_path}/{name}".strip("/") if rel_path else name
             try:
-                info = sync_core.remote_path_size(cfg, side, host, child, rclone=rclone, timeout=180)
+                info = sync_core.remote_path_size(
+                    cfg,
+                    side,
+                    host,
+                    child,
+                    rclone=rclone,
+                    timeout=180,
+                    proc_set=self._size_procs,
+                    should_cancel=lambda: self._closing,
+                )
                 nbytes = int(info.get("bytes") or 0)
-                self.after(0, lambda n=name, b=nbytes: pane.update_entry_size(n, b, gen))
+                if not self._closing:
+                    self.after(0, lambda n=name, b=nbytes: pane.update_entry_size(n, b, gen))
             except Exception as exc:
+                if self._closing:
+                    return
                 self.after(
                     0,
                     lambda n=name, e=str(exc): pane.update_entry_size(n, -1, gen, err=e),
                 )
 
         for e in dirs:
+            if self._closing:
+                break
             self._size_pool.submit(one, str(e["name"]))
+
+    def _shutdown_background(self) -> None:
+        """关掉窗口时停掉算目录大小的后台任务，避免进程还在等 rclone。"""
+        self._closing = True
+        for proc in list(self._size_procs):
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            self._size_pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+    def _on_close(self) -> None:
+        self._shutdown_background()
+        self.destroy()
 
     def _clear_other_pane_pick(self, keep_side: str) -> None:
         """两侧只保留一侧选中：清掉另一侧高亮和钉住。"""
@@ -1269,6 +1307,7 @@ class SyncGUI(_RootBase):
         resync = bool(self.resync_var.get())
         dry = bool(self.dry_var.get())
         no_excl = bool(self.no_excl_var.get())
+        delete_extra = bool(self.delete_extra_var.get())
 
         if scope == "selection" and not path:
             messagebox.showwarning(
@@ -1303,12 +1342,21 @@ class SyncGUI(_RootBase):
             )
         elif op.startswith("move"):
             warn = "\n\n警告：移动会在成功后删除源端文件。"
+        elif op.startswith("copy") and delete_extra:
+            warn = (
+                "\n\n警告：已勾选「复制时删除多余」。"
+                "目标端有、源端没有的文件和目录会被删掉，效果类似覆盖。"
+                "未勾选 Force 时，删除数量有上限。"
+            )
+        elif delete_extra:
+            warn = "\n\n提示：「复制时删除多余」只对复制生效，当前操作会忽略这个勾选。"
         if scope == "root":
             warn += "\n\n注意：范围是「整仓(根)」，会同步 sync 下全部内容。"
         if not messagebox.askokcancel(
             "确认执行",
             f"操作: {op_label}\n范围: {desc}\npath: {path or '(整仓根)'}\n"
-            f"冲突: {conflict}\nforce={force} resync={resync} dry-run={dry}{warn}",
+            f"冲突: {conflict}\nforce={force} resync={resync} dry-run={dry} "
+            f"delete-extra={delete_extra}{warn}",
             parent=self,
         ):
             return
@@ -1353,6 +1401,8 @@ class SyncGUI(_RootBase):
                         dry_run=dry,
                         path=path or None,
                         no_exclude=no_excl,
+                        delete_extra=delete_extra and op.startswith("copy-"),
+                        force=force,
                         log_callback=self._log_cb,
                         progress_callback=self._progress_cb,
                     )
@@ -1409,6 +1459,7 @@ def main() -> int:
             pass
     app = SyncGUI()
     app.mainloop()
+    app._shutdown_background()
     return 0
 
 

@@ -38,3 +38,8 @@ Desktop.ini
 *.tmp
 *.temp
 *.bak
+
+# exe 打包产物（scripts/windows/build-exe.ps1 生成）
+build/
+dist/
+*.spec

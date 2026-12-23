@@ -199,8 +199,10 @@ class ServerConfigDialog(tk.Toplevel):
         self.withdraw()
 
         pad = {"padx": 8, "pady": 4}
-        frm = ttk.Frame(self, padding=10)
-        frm.pack(fill=tk.BOTH, expand=True)
+        # 底部按钮固定不动；上面的表单放进可滚动区域，窗口小了也不用一直放大
+        self._btn_bar = ttk.Frame(self, padding=(10, 4, 10, 8))
+        self._btn_bar.pack(side=tk.BOTTOM, fill=tk.X)
+        frm = self._make_scroll_area()
 
         # 通用
         gen = ttk.LabelFrame(frm, text="通用", padding=8)
@@ -254,13 +256,13 @@ class ServerConfigDialog(tk.Toplevel):
             for i, (lab, key) in enumerate(rows):
                 ttk.Label(box, text=lab).grid(row=i, column=0, sticky="w", **pad)
                 show = "*" if key == "password" else None
-                ttk.Entry(box, textvariable=vars_map[key], width=42, show=show or "").grid(
-                    row=i, column=1, sticky="we", **pad
-                )
+                entry = ttk.Entry(box, textvariable=vars_map[key], width=42, show=show or "")
+                entry.grid(row=i, column=1, sticky="we", **pad)
+                if key == "password":
+                    self._add_show_password_toggle(box, entry, row=i)
             box.columnconfigure(1, weight=1)
 
-        btns = ttk.Frame(frm)
-        btns.pack(fill=tk.X, pady=8)
+        btns = self._btn_bar
         make_button(btns, "取消", command=self.destroy, bootstyle="secondary").pack(
             side=tk.RIGHT, padx=4
         )
@@ -268,6 +270,7 @@ class ServerConfigDialog(tk.Toplevel):
             side=tk.RIGHT, padx=4
         )
 
+        self.minsize(460, 320)
         _center_toplevel(self, master, 560, 680)
         self.deiconify()
         self.lift()
@@ -279,6 +282,61 @@ class ServerConfigDialog(tk.Toplevel):
         self.grab_set()
         self.focus_force()
         self.wait_visibility()
+
+    @staticmethod
+    def _add_show_password_toggle(box: ttk.Frame, entry: ttk.Entry, row: int) -> None:
+        """密码框右边放一个「显示」勾选，勾上就显示明文。"""
+        visible = tk.BooleanVar(value=False)
+
+        def toggle() -> None:
+            entry.configure(show="" if visible.get() else "*")
+
+        ttk.Checkbutton(box, text="显示", variable=visible, command=toggle).grid(
+            row=row, column=2, sticky="w", padx=(0, 8)
+        )
+
+    def _make_scroll_area(self) -> ttk.Frame:
+        """建一个带竖向滚动条的区域，返回里面用来放控件的 Frame。支持鼠标滚轮。"""
+        holder = ttk.Frame(self)
+        holder.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        canvas = tk.Canvas(holder, highlightthickness=0, borderwidth=0)
+        vbar = ttk.Scrollbar(holder, orient=tk.VERTICAL, command=canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        inner = ttk.Frame(canvas, padding=10)
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        def on_inner_resize(_e=None) -> None:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def on_canvas_resize(e) -> None:
+            # 内容宽度跟着窗口宽度走，输入框才会跟着拉伸
+            canvas.itemconfigure(win_id, width=e.width)
+
+        inner.bind("<Configure>", on_inner_resize)
+        canvas.bind("<Configure>", on_canvas_resize)
+
+        def content_taller_than_view() -> bool:
+            return inner.winfo_reqheight() > canvas.winfo_height()
+
+        def on_wheel(e) -> None:
+            if not content_taller_than_view():
+                return
+            if getattr(e, "num", 0) == 4:
+                step = -1
+            elif getattr(e, "num", 0) == 5:
+                step = 1
+            else:
+                step = -1 if e.delta > 0 else 1
+            canvas.yview_scroll(step * 2, "units")
+
+        # 只在本窗口存在期间绑定滚轮，关掉后自动失效
+        self.bind("<MouseWheel>", on_wheel)
+        self.bind("<Button-4>", on_wheel)
+        self.bind("<Button-5>", on_wheel)
+        return inner
 
     def _on_save(self) -> None:
         try:
@@ -1003,6 +1061,14 @@ class SyncGUI(_RootBase):
     def _ui_log(self, msg: str, level: str = "INFO") -> None:
         line = f"{sync_core.datetime.now():%Y-%m-%d %H:%M:%S} [{level:<5}] {msg}"
         self._log_q.put(line)
+        # 界面上的提示/报错也写进日志文件，弹窗关掉后还能查到原因
+        try:
+            log_file = sync_core.PROJECT_ROOT / "logs" / f"gui-{sync_core.datetime.now():%Y%m%d}.log"
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            with log_file.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
 
     def _bootstrap(self) -> None:
         try:
@@ -1062,9 +1128,22 @@ class SyncGUI(_RootBase):
                 )
                 self.rclone = sync_core.find_rclone(self.cfg)
                 ha, hb = sync_core.probe_hosts(self.cfg, log)
-                if not ha or not hb:
-                    raise RuntimeError("两端需至少各有一个可达 IP，请检查「配置服务器」里的 hosts")
+                unreachable = [
+                    f"服务器{side}: {', '.join(str(h) for h in (self.cfg['servers'][side].get('hosts') or [])) or '(没填地址)'}"
+                    for side, h in (("A", ha), ("B", hb))
+                    if not h
+                ]
+                if unreachable:
+                    raise RuntimeError(
+                        "下面的服务器所有地址的 SSH 端口都连不上：\n"
+                        + "\n".join(unreachable)
+                        + "\n\n请检查网络 / VPN，或在「配置服务器」里改地址和端口。"
+                    )
                 sync_core.write_rclone_config(self.cfg, ha, hb, self.rclone, log)
+                for side, host in (("A", ha), ("B", hb)):
+                    log(f"验证服务器{side} 登录…")
+                    sync_core.verify_login(self.cfg, side, host, self.rclone)
+                    log(f"服务器{side} 登录成功")
                 self.host_a, self.host_b = ha, hb
                 self.after(0, lambda: self._on_connected(ha, hb))
             except Exception as exc:
@@ -1081,7 +1160,8 @@ class SyncGUI(_RootBase):
         self._update_path_hint()
 
     def _on_connect_fail(self, err: str) -> None:
-        self.conn_var.set("连接失败")
+        first = (err or "").strip().splitlines()[0] if (err or "").strip() else "未知原因"
+        self.conn_var.set("连接失败：" + (first if len(first) <= 60 else first[:60] + "…"))
         self._set_busy(False)
         self._ui_log(err, "ERROR")
         messagebox.showerror("连接失败", err, parent=self)

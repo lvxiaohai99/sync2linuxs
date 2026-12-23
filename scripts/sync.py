@@ -37,10 +37,52 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 
-# 脚本在 scripts/，项目根目录上一级
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+def _is_frozen() -> bool:
+    """是否运行在 PyInstaller 打包出来的 exe 里。"""
+    return bool(getattr(sys, "frozen", False))
+
+
+def _resolve_project_root() -> Path:
+    """
+    项目根目录（放 config.json / logs / bin / .syncignore 的地方）。
+    - 源码运行：脚本在 scripts/，根目录是上一级
+    - exe 运行：根目录就是 exe 所在目录（不能用 __file__，它指向临时解压目录）
+    """
+    if _is_frozen():
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def _resolve_example_config() -> Path:
+    """config.example.json：优先用根目录旁边的；exe 里另外内置了一份兜底。"""
+    beside = PROJECT_ROOT / "config.example.json"
+    if beside.exists() or not _is_frozen():
+        return beside
+    bundled = Path(getattr(sys, "_MEIPASS", "")) / "config.example.json"
+    return bundled if bundled.exists() else beside
+
+
+def _hide_child_console_windows() -> None:
+    """
+    无控制台的 exe（双击打开的图形界面）每次调用 rclone / ssh 都会闪出黑窗口。
+    给所有子进程默认加 CREATE_NO_WINDOW，只在 Windows 的 exe 里生效。
+    """
+    if not (sys.platform == "win32" and _is_frozen()):
+        return
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    original_init = subprocess.Popen.__init__
+
+    def patched_init(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        kwargs["creationflags"] = kwargs.get("creationflags", 0) | no_window
+        original_init(self, *args, **kwargs)
+
+    subprocess.Popen.__init__ = patched_init  # type: ignore[assignment]
+
+
+PROJECT_ROOT = _resolve_project_root()
 CONFIG_PATH = PROJECT_ROOT / "config.json"
-EXAMPLE_CONFIG_PATH = PROJECT_ROOT / "config.example.json"
+EXAMPLE_CONFIG_PATH = _resolve_example_config()
+_hide_child_console_windows()
 
 
 def expand_path(p: str) -> Path:
@@ -187,6 +229,14 @@ def find_rclone(cfg: Dict[str, Any], auto_download: bool = True) -> Path:
     for c in candidates:
         if c.exists():
             return c
+
+    # exe 里内置的 rclone（打包时 --add-binary 放进去的，运行时解压在临时目录）
+    if _is_frozen():
+        bundled_dir = Path(getattr(sys, "_MEIPASS", "")) / "bin"
+        for name in ("rclone.exe", "rclone"):
+            b = bundled_dir / name
+            if b.exists():
+                return b
 
     from shutil import which
 
@@ -1051,29 +1101,45 @@ def apply_remote_file_modes(
 ) -> int:
     """
     在远端按快照恢复普通文件权限。
-    stdin 每行：相对路径<TAB>八进制权限。目标上不存在的路径跳过。
+    stdin 每行：八进制权限<TAB>相对路径（已按权限排序）。目标上不存在的路径跳过。
+
+    性能：必须「同一权限的文件攒一批、一次 chmod」。
+    以前每个文件单独调一次 chmod，在 ARM 服务器上约 7 毫秒一个，27 万个文件要半小时以上；
+    批量后只要十几秒。返回值是「权限真正被改动的文件数」（chmod -c 只报告有变化的）。
     """
     root = remote_root.strip("/")
-    lines_out: List[str] = []
-    for path, mode in sorted(modes.items()):
+    records: List[Tuple[str, str]] = []
+    for path, mode in modes.items():
         parsed = parse_mode_record(f"{path}\t{mode}")
         if not parsed:
             continue
-        lines_out.append(f"{parsed[0]}\t{parsed[1]}")
-    payload = "\n".join(lines_out)
+        records.append((parsed[1], parsed[0]))  # (mode, path)
+    records.sort()  # 同权限挨在一起，远端才能成批 chmod
+    payload = "\n".join(f"{m}\t{p}" for m, p in records)
     remote_cmd = _remote_bash(
         f"""
 set +e
 cd "$HOME/{root}" || exit 1
 n=0
-while IFS=$'\\t' read -r path mode; do
+cur=""
+batch=()
+flush() {{
+  if [ "${{#batch[@]}}" -gt 0 ]; then
+    c=$(chmod -c "$cur" -- "${{batch[@]}}" 2>/dev/null | wc -l)
+    n=$((n + c))
+  fi
+  batch=()
+}}
+while IFS=$'\\t' read -r mode path; do
   path=${{path%$'\\r'}}
   mode=${{mode%$'\\r'}}
   [ -n "$path" ] || continue
   [ -n "$mode" ] || continue
-  [ -f "$path" ] || continue
-  chmod "$mode" -- "$path" 2>/dev/null && n=$((n+1))
+  if [ "$mode" != "$cur" ]; then flush; cur="$mode"; fi
+  batch+=("$path")
+  if [ "${{#batch[@]}}" -ge 300 ]; then flush; fi
 done
+flush
 echo "$n"
 """.strip()
     )
@@ -1131,21 +1197,52 @@ def snapshot_source_attrs(
     return snap
 
 
+def _has_exec_bit(mode: str) -> bool:
+    """八进制权限里 属主/属组/其他 任一有 x 位。"""
+    try:
+        return bool(int(mode, 8) & 0o111)
+    except ValueError:
+        return False
+
+
 def plan_bisync_mode_restore(
     before_a: Dict[str, str],
     before_b: Dict[str, str],
+    prefer: str = "",
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     """
     双向同步后该写回哪些权限。
-    同步前这边就有的文件，恢复这边原来的权限；
-    同步后才从对面过来的新文件，用对面同步前的权限。
+    - 只在一边存在的文件：两边都用存在那边同步前的权限（新文件从对面过来）。
+    - 两边都有的文件：
+        prefer="a" / "b"（冲突策略 a-wins / b-wins）：以赢的一边为准，两边写成一样。
+          这样某一边以前被弄丢了 +x（比如 600/700），会被赢的一边的权限修好，
+          而不是把错误权限原样写回去。
+        prefer=""（newer / keep-both）：各自保留自己的权限；
+          但只要有一边带可执行位、另一边没有，就取带可执行位的，避免 +x 丢失。
     """
-    restore_a = dict(before_a or {})
-    restore_b = dict(before_b or {})
-    for path, mode in (before_b or {}).items():
-        restore_a.setdefault(path, mode)
-    for path, mode in (before_a or {}).items():
-        restore_b.setdefault(path, mode)
+    prefer = (prefer or "").strip().lower()
+    a = dict(before_a or {})
+    b = dict(before_b or {})
+    restore_a: Dict[str, str] = {}
+    restore_b: Dict[str, str] = {}
+
+    for path in set(a) | set(b):
+        ma, mb = a.get(path), b.get(path)
+        if ma is None or mb is None:
+            only = ma if ma is not None else mb
+            restore_a[path] = restore_b[path] = only  # type: ignore[assignment]
+            continue
+        if prefer == "a":
+            restore_a[path] = restore_b[path] = ma
+        elif prefer == "b":
+            restore_a[path] = restore_b[path] = mb
+        else:
+            if _has_exec_bit(ma) and not _has_exec_bit(mb):
+                restore_a[path], restore_b[path] = ma, ma
+            elif _has_exec_bit(mb) and not _has_exec_bit(ma):
+                restore_a[path], restore_b[path] = mb, mb
+            else:
+                restore_a[path], restore_b[path] = ma, mb
     return restore_a, restore_b
 
 
@@ -1183,6 +1280,7 @@ def reconcile_executable_bits(
     prelisted_modes: Optional[Dict[str, str]] = None,
     prelisted_modes_a: Optional[Dict[str, str]] = None,
     prelisted_modes_b: Optional[Dict[str, str]] = None,
+    prefer: str = "",
 ) -> bool:
     """
     rclone SFTP 不会保留 Unix 权限位。同步成功后：
@@ -1223,7 +1321,7 @@ def reconcile_executable_bits(
         and prelisted_modes_b is not None
     ):
         restore_a, restore_b = plan_bisync_mode_restore(
-            prelisted_modes_a, prelisted_modes_b
+            prelisted_modes_a, prelisted_modes_b, prefer=prefer
         )
         try:
             n_a = apply_remote_file_modes(
@@ -1784,6 +1882,99 @@ def list_remote_dir(
 
     entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
     return entries
+
+
+# rclone / ssh 常见英文报错 → 人话原因（按顺序匹配，先命中先用）
+_CONNECT_ERROR_HINTS: List[Tuple[Tuple[str, ...], str]] = [
+    (
+        ("unable to authenticate", "no supported methods remain", "permission denied"),
+        "登录被拒绝：用户名、密码或私钥不对。请在「配置服务器」里核对；用私钥时确认公钥已加到服务器的 ~/.ssh/authorized_keys。",
+    ),
+    (
+        ("failed to parse private key", "ssh: no key found", "passphrase"),
+        "私钥文件读不了：路径指向的不是私钥，或私钥设置了口令（rclone 不支持带口令私钥）。",
+    ),
+    (
+        ("connection refused",),
+        "服务器拒绝连接：SSH 服务没开，或端口填错了。",
+    ),
+    (
+        ("i/o timeout", "timed out", "deadline exceeded", "no route to host", "network is unreachable"),
+        "连接超时：网络不通，检查 VPN / 内网 / 防火墙，或地址是否填对。",
+    ),
+    (
+        ("directory not found",),
+        "服务器上没有同步目录：确认 sync_dir 填对，并在服务器上建好这个目录（例如 mkdir ~/sync）。",
+    ),
+    (
+        ("host key", "knownhosts"),
+        "服务器指纹校验失败：服务器可能重装过，请清理本机 known_hosts 里这个地址的旧记录。",
+    ),
+]
+
+
+def explain_connect_error(raw: str) -> str:
+    """把 rclone/ssh 的英文报错翻成中文原因；认不出就返回空字符串。"""
+    text = (raw or "").lower()
+    for keys, reason in _CONNECT_ERROR_HINTS:
+        if any(k in text for k in keys):
+            return reason
+    return ""
+
+
+def verify_login(
+    cfg: Dict[str, Any],
+    side: str,
+    host: str,
+    rclone: Path,
+    timeout: float = 45,
+) -> None:
+    """
+    真正登录一次服务器，列一下同步目录。
+    端口通不代表能登录（密码/私钥错时只有这一步才会暴露），失败时抛出带中文原因的异常。
+    """
+    srv = cfg["servers"][side]
+    label = srv.get("label") or side
+    sync_dir = cfg.get("sync_dir") or "sync"
+    remote_spec = build_remote_path(srv["remote"], host, join_sync_path(sync_dir))
+    cmd = [
+        str(rclone),
+        "lsf",
+        remote_spec,
+        "--max-depth",
+        "1",
+        "--contimeout",
+        f"{int(float(cfg.get('connect_timeout_sec') or 10))}s",
+        "--low-level-retries",
+        "1",
+        "--retries",
+        "1",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            f"服务器{label}（{host}）登录超时（{int(timeout)} 秒没响应）。\n"
+            "可能网络很慢或 SSH 卡住了，稍后点「连接 / 刷新」重试。"
+        )
+    if proc.returncode == 0:
+        return
+    # rclone 每次都会打一条 "No host key validation" 提示，与失败无关，还会误命中指纹规则
+    raw = "\n".join(
+        ln
+        for ln in (proc.stderr or proc.stdout or "").strip().splitlines()
+        if "No host key validation" not in ln
+    )
+    last_lines = "\n".join(raw.splitlines()[-2:]) or f"exit {proc.returncode}"
+    reason = explain_connect_error(raw) or "未知原因，见下面的原始报错。"
+    raise RuntimeError(f"服务器{label}（{host}）连接失败：{reason}\n\n原始报错：\n{last_lines}")
 
 
 def remote_path_size(
@@ -2662,6 +2853,8 @@ def run_sync(
                     else None,
                     prelisted_modes_a=None if mirror_mode else pre_modes_a,
                     prelisted_modes_b=None if mirror_mode else pre_modes_b,
+                    # b-wins / a-wins：两边都有的文件，权限也以赢的一边为准
+                    prefer={"a-wins": "a", "b-wins": "b"}.get(conflict_mode, ""),
                 ):
                     finalize_ok = False
             else:

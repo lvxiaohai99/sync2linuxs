@@ -24,6 +24,7 @@ sync2linuxs/
     ├── windows/           # Windows 专用
     │   ├── sync.ps1
     │   ├── gui.ps1
+    │   ├── build-exe.ps1  # 打包成 exe（PyInstaller）
     │   ├── deploy.ps1
     │   ├── sync-force.ps1
     │   └── test-resync.ps1
@@ -125,6 +126,26 @@ pip install -r scripts/requirements-gui.txt
 ```
 
 安装后重启 GUI，在 **视图 → 主题** 切换 Nord / Catppuccin / Solarized / Tokyo Night 等；偏好保存在 `gui_prefs.json`。
+
+### 打包成 exe（Windows，不装 Python 的电脑也能用）
+
+```powershell
+.\scripts\windows\build-exe.ps1                 # 只打图形界面
+.\scripts\windows\build-exe.ps1 -WithCli        # 再多打一个命令行版 sync2linuxs-cli.exe
+.\scripts\windows\build-exe.ps1 -IncludeConfig  # 连当前 config.json 一起带走（可能含密码，别发给别人）
+```
+
+脚本会自动装缺少的 `pyinstaller` / `ttkbootstrap` / `paramiko`，产物在 `dist\sync2linuxs\`，整个文件夹拷到别的电脑就能用：
+
+| 文件 | 说明 |
+|------|------|
+| `sync2linuxs.exe` | 图形界面，双击打开，无黑窗口 |
+| `sync2linuxs-cli.exe` | 命令行版（只有加 `-WithCli` 才有），参数同 `python scripts/sync.py` |
+| `config.example.json` | 配置模板；首次打开自动生成 `config.json`，再点「配置服务器」填写 |
+| `.syncignore` | 排除规则，改它即可，不用重新打包 |
+| rclone | **已直接打进 exe**，不用另外下载或带 `bin\` 文件夹。打包前项目里没有 `bin\rclone.exe` 会自动下载。如果 exe 旁边另放了 `bin\rclone.exe`，会优先用它（方便临时换版本） |
+
+exe 运行时，`config.json`、`logs\`、`gui_prefs.json` 都放在 **exe 所在目录**。打包前请先关掉正在运行的 `sync2linuxs.exe`，否则会提示拒绝访问。
 
 ---
 
@@ -239,10 +260,26 @@ python scripts/sync.py --path git_code/bsp_repo/rootfs-emmc --conflict a-wins
 
 ---
 
-**版本：** 2.14  
-**最后更新：** 2026-12-17
+**版本：** 2.15  
+**最后更新：** 2026-12-23
 
 ### 近期说明
+
+- **2026-12-23 已把 A 的 `jgzd_git/bsp/iot_vst` 按 B 对齐（含 `.git`）**：先镜像 B→A（删了 A 上 B 没有的 10 处，包括一个旧的 `.git/index.lock`），再把 2063 个「Git 跟踪、但被 `.syncignore` 挡住」的文件从 B 补到 A，并按 B 设好权限。现在两边以及 `mt` / `utils` / `cicos_rk3576` 三个子仓库的 `git status` 都一样。镜像前，A 上 3 个 B 已移走的文档备份在 A 的 `~/sync_backup/20261223_iot_vst_docs/`。
+  - **注意：这几条排除规则会误伤源码，下次「收窄」时要改**：`build-*/` 把 `device/rockchip/common/build-hooks/` 整个挡掉了（这次手工补了 `85-ota.sh`）；`target/` 挡掉内核 `drivers/target`；`*.bin` 挡掉 esp32 固件；`**/tools/testing/selftests/` 挡掉 1783 个内核测试文件；还有 `env/`、`*.a`、`toolchains/`、`buildroot/`、`.project` / `.cproject` / `.settings/`。在规则收窄之前，日常双向同步不会再删这些文件，但 B 上对它们的修改也**不会**同步到 A。
+  - 这个范围以后要做日常双向同步，第一次先用 `b-wins` 做一次 `--resync`，重建基准。
+
+- **同步收尾的「对齐权限」从半小时缩到十几秒**：以前每个文件单独调一次 `chmod`，在 ARM 服务器上约 7 毫秒一个，27 万个文件要三十多分钟（日志停在「对齐可执行权限」那一行不动）。现在同权限的文件攒一批、一次 `chmod`，实测 3000 个文件从 21.8 秒降到 0.15 秒。日志里「chmod N 次」现在是**权限真正被改动的文件数**，大部分没变化的文件不再计入。
+
+- **修好「resync 后某一边脚本丢了可执行权限」**：以前双向同步后，每边都恢复成「自己同步前的权限」，如果某一边的脚本早就被旧版本弄成了 `600`，就会原样写回去，Git 就显示权限被改。现在冲突策略是 `b-wins` / `a-wins` 时，两边都有的文件**权限也以赢的一边为准**；`newer` / `keep-both` 时，只要有一边带可执行位就保留，不会再丢。
+- **看到 Git 显示「修改」先别慌**：两边文件内容一样（比 md5），只是一边的 `.git`（提交记录）比另一边新，等下次同步把 `.git` 带过去就消失了。同步完成前不要在落后的那一边提交。
+
+- **连接失败会说清楚原因**：点「连接 / 刷新」时，除了探测端口，还会真正登录 A/B 各一次。用户名、密码或私钥不对，连接超时，端口被拒，服务器上没有 `sync` 目录，这几种情况都会翻成中文原因，显示在状态栏和弹窗里，同时写进 `logs/gui-日期.log`。配置窗口的密码框旁边加了「显示」勾选，可以查看明文。
+- **用 exe 时注意**：exe 第一次运行会从模板生成一份新的 `config.json`，里面没有私钥和密码，必须先在「配置服务器」里填好才能连上。打包时加 `-IncludeConfig` 可以直接带上项目现有的配置。
+
+- **「服务器与同步配置」窗口可以滚动了**：内容多、窗口小时出现竖向滚动条，也支持鼠标滚轮；「保存 / 取消」按钮固定在底部，不用再把窗口拉大。
+
+- **新增 exe 打包脚本** `scripts/windows/build-exe.ps1`：打出单文件 `sync2linuxs.exe`。`sync.py` 在 exe 里会把 exe 所在目录当作项目根目录，并且不再弹出 rclone / ssh 的黑窗口。rclone 已内置在 exe 里，单个 exe 拷到别的电脑就能用。已知限制：exe 约 55 MB（含 rclone），每次启动都要先解压到临时目录，会慢几秒；目前只打了 Windows 版，macOS / Linux 需要在各自系统上另行用 PyInstaller 打包。
 
 - **关闭同步窗口会立刻结束后台算目录大小的任务**。以前窗口关了，终端还要等这些 rclone 算完，看起来像程序没退出。
 - **双向同步 / 镜像也会在传输前记下权限，并按完整权限写回**。以前只补 `+x`，而且收尾超时后仍显示“全部完成”。现在权限记录失败会取消本次同步；收尾失败会明确报失败。

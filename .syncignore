@@ -121,6 +121,11 @@ cmake-build-*/
 **/.git/*.lock
 **/.git/**/*.lock
 **/.git/objects/tmp_*
+# GitLens / GitKraken 每次打开仓库都会改写 .git/gk/config（只记「最近访问时间」，不影响仓库）。
+# 两端随时在变，会让 bisync 收尾校验报 "Size/Modtime not equal" 而整次中止，所以不同步。
+# 不带 ** 的那条是给「同步范围本身就是仓库根」时用的（相对根就是 .git/gk/）。
+**/.git/gk/
+.git/gk/
 *.orig
 
 # SVN
@@ -203,6 +208,17 @@ iot_vst/**
 **/buildroot/
 **/prebuilts/
 **/output/
+# 上面三条的 ** 写法匹配不到「同步范围根目录下的顶层目录」（实测：同步范围选 forrepo 时，
+# forrepo/buildroot、forrepo/output 会漏同步）。不带 ** 的写法在任意层级都生效，所以再补一遍：
+buildroot/
+prebuilts/
+output/
+
+# 内核 / u-boot 编译中间产物（kbuild 的 .xxx.o.cmd 依赖记录、栈用量 .su）：
+# 哪边编译哪边就会变，两边永远对不上，会让 bisync 收尾校验失败而整次中止
+.*.cmd
+**/.*.cmd
+*.su
 
 # mt 第三方测量包（deb/解压产物，体积大且非源码）
 jgzd_git/mt/_thirdparty_measure/
